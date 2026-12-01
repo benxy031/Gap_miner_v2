@@ -40,6 +40,21 @@ run_expected 2 env CUDA_VISIBLE_DEVICES= "$bin" verify --cpu --expr 101 --gap 6
 contains 'PRIME BETWEEN: N + 2 = 103'
 run_expected 2 env CUDA_VISIBLE_DEVICES= "$bin" verify --cpu --expr 2 --gap 3
 contains 'PRIME BETWEEN: N + 1 = 3'
+run_expected 2 env CUDA_VISIBLE_DEVICES= "$bin" verify --cpu --expr 5 --gap 6
+contains 'PRIME BETWEEN: N + 2 = 7'
+run_expected 2 env CUDA_VISIBLE_DEVICES= "$bin" verify --cpu --expr 11 --gap 18 --pmax 1000000
+contains 'PRIME BETWEEN: N + 2 = 13'
+run_expected 0 env CUDA_VISIBLE_DEVICES= "$bin" verify --cpu --expr 7 --gap 4 --pmax 1000000
+contains 'verdict: VALID'
+for depth in 0 2 3 7 100000; do
+    run_expected 2 env CUDA_VISIBLE_DEVICES= "$bin" verify --cpu --expr 113 --gap 18 --pmax "$depth"
+    contains 'PRIME BETWEEN: N + 14 = 127'
+done
+run_expected 0 env CUDA_VISIBLE_DEVICES= "$bin" verify --cpu \
+    --expr '1931 * 1933# / 7230 - 30244' --gap 66520
+contains 'verdict: VALID'
+run_expected 2 env CUDA_VISIBLE_DEVICES= "$bin" verify --cpu --expr 101 --gap 6 --pmax 0
+contains 'PRIME BETWEEN: N + 2 = 103'
 run_expected 1 env CUDA_VISIBLE_DEVICES= "$bin" verify --cpu --expr 101 --gap 4
 contains 'verdict: INVALID (endpoint composite)'
 run_expected 3 env CUDA_VISIBLE_DEVICES= "$bin" verify --cpu --expr invalid --gap 2
@@ -102,6 +117,9 @@ done
 
 run_expected 0 env GV_TEST_FAIL=sieve "$mock" verify --cpu --expr 101 --gap 2
 contains 'verdict: VALID'
+run_expected 5 env GV_TEST_FAIL=cpu_sieve "$mock" verify --cpu --expr 101 --gap 6
+contains 'CPU interval sieve prime generation failed'
+contains 'verdict: ERROR'
 run_expected 4 env GV_TEST_FAIL=large "$mock" verify --expr '2^32768 + 1' --gap 2
 contains 'verdict: UNVERIFIED'
 omits 'verdict: VALID'

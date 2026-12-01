@@ -1,5 +1,9 @@
-GpuVerify v1 benchmark — RTX 3070 (sm_86), IDLE GPU, measured 2026-10-11
+Historical GpuVerify v1 benchmark — RTX 3070, 2026-10-11
 =====================================================================
+WARNING: the built-in timer uses CPU time, not elapsed wall time. The
+throughputs and full-DB projection below are not valid wall-time estimates;
+the projection also does not measure the two-endpoint-per-row sweep.
+See README.md for later wall-clock measurements. Preserved for provenance.
 Strong PRP base 2, one candidate per thread, 4-way unrolled CIOS.
 
   bits   digits   PRP/s    notes

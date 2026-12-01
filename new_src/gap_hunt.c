@@ -1683,12 +1683,15 @@ int gap_hunt_run(const struct gap_hunt_config *cfg) {
         return 1;
 
     /* Runtime K (GAP_HUNT_BATCH env): windows per accumulated MR batch. */
+    int batch_pinned = 0;
     {
         const char *kb = getenv("GAP_HUNT_BATCH");
         if (kb && kb[0]) {
             int v = atoi(kb);
-            if (v >= 1 && v <= GAP_HUNT_BATCH_MAX)
+            if (v >= 1 && v <= GAP_HUNT_BATCH_MAX) {
                 g_batch = v;
+                batch_pinned = 1;
+            }
             else if (v > GAP_HUNT_BATCH_MAX)
                 fprintf(stderr,
                         "[GAP_HUNT] GAP_HUNT_BATCH=%d exceeds the compile-time "
@@ -1813,20 +1816,114 @@ int gap_hunt_run(const struct gap_hunt_config *cfg) {
         return 1;
     }
     double logbase = (256.0 + (double)rt.shift) * log(2.0);
+    /* ---- windows per MR flight (2026-12-01) ------------------------------
+       A bigger flight pays when a window is expensive: the per-round fixed
+       cost and the fill/scan overlap amortise over more windows, and the
+       longer MR round hides the next fill.  Measured at the post-trim scan
+       geometry, ABBA passes, identical gap sets: shift450/p67 m16 K=1024
+       12238 win/s vs 2048 12218 / 4096 12006 (1024 is best there);
+       shift720/p98 m16 1024 4466 vs 2048 4936 / 4096 4965 (+11.2%);
+       shift1017/p130 m10 1024 1230 vs 2048 1361 / 4096 1429-1440 (+16.5%).
+       So the default follows logbase and GAP_HUNT_BATCH still pins it. */
+    if (!batch_pinned) {
+        if (logbase >= 800.0)
+            g_batch = 4096;
+        else if (logbase >= 600.0)
+            g_batch = 2048;
+    }
+    /* ---- scan length (2026-12-01) ---------------------------------------
+       The scan is [b_k - back_limit, b_k - back_limit + interval).  Only the
+       designed region [1, gap_target) of the window is prime-poor; the rest
+       of the file's 2*gap_target window is covered at the natural density.
+       Measured (devbox 3070, fixed k ranges, 102400-81920 windows/arm): the
+       second half of that window plus the old 24*logbase extension carried
+       2-8% of the qualifying gaps for 23-58% of the work, so the scan is now
+
+           scan = gap_target + 18*logbase     (auto, the default)
+           scan = 2*gap_target + 24*logbase   (GAP_HUNT_GEOM=legacy)
+
+       i.e. the designed region plus 18 spacings of room for a gap to END in,
+       and nothing past that.  18 is the measured compromise: at shift1017/p130
+       90% of gap ends lie within gap_target+13 spacings and the m>=16-19
+       events within +16.  Aggressive trims (the designed region alone,
+       GAP_HUNT_SCAN=gap_target) reach 1.5-1.6x but cost that tail - a merit-17
+       gap starting late in the designed region can no longer close (1 of 5
+       m>=16 events survived), so it is NOT the default.  The 18-spacing rule
+       in turn kept 100% of the m>=14 tail (81920 windows: 12 gaps at m>=18,
+       3 at m>=20, top merit 24.1 - all identical to legacy, emitted set a
+       strict subset) at 1.32-1.47x the gaps/s.  See the README section
+       "GAP_HUNT - scan length".  GAP_HUNT_SCAN=<n> overrides the span (both
+       modes), GAP_HUNT_EXT=<logbase units> adds an extension past the span
+       (default 0, 24 in legacy mode). */
+    int legacy_geom = 0;
+    {
+        const char *gv = getenv("GAP_HUNT_GEOM");
+        if (gv && gv[0]) {
+            if (strcmp(gv, "legacy") == 0)
+                legacy_geom = 1;
+            else if (strcmp(gv, "auto") != 0) {
+                fprintf(stderr, "[GAP_HUNT] GAP_HUNT_GEOM must be auto or "
+                                "legacy (got %s)\n", gv);
+                crt_runtime_free(&rt);
+                return 1;
+            }
+        }
+    }
     uint64_t back_limit = (uint64_t)ceil(2.0 * logbase);
     if (back_limit < 4096)
         back_limit = 4096;
     if (back_limit & 1ULL)
         back_limit++;
+    uint64_t margin = (uint64_t)ceil(2.0 * logbase);
+    uint64_t scan = rt.window;
+    if (!legacy_geom) {
+        /* room = how far past the designed region a gap may END.  Measured
+           (shift1017/p130): 90% of ends lie within gap_target+13 spacings,
+           the m>=16-19 events within +16, and the 24-spacing extension past
+           the 2*gap_target window carries only 3.6% of gaps at mean merit
+           10.8 (max 12.9) for 27% of the work.  18 spacings keeps 100% of the
+           measured m>=14 tail at ~59% of the old interval. */
+        uint64_t room = (uint64_t)ceil(18.0 * logbase);
+        uint64_t need = (uint64_t)ceil(cfg->min_merit * logbase) + margin;
+        scan = rt.gap_target + room;
+        if (need > scan)
+            scan = need;
+    }
+    {
+        const char *sv = getenv("GAP_HUNT_SCAN");
+        if (sv && sv[0]) {
+            uint64_t v = strtoull(sv, NULL, 10);
+            if (v < 1024 || v > 4 * rt.window) {
+                fprintf(stderr, "[GAP_HUNT] GAP_HUNT_SCAN=%s out of range "
+                        "(1024..%llu)\n", sv,
+                        (unsigned long long)(4 * rt.window));
+                crt_runtime_free(&rt);
+                return 1;
+            }
+            scan = v;
+        }
+    }
+    if (!crt_runtime_set_window(&rt, scan)) {
+        fprintf(stderr, "[GAP_HUNT] template build failed for scan=%llu\n",
+                (unsigned long long)scan);
+        crt_runtime_free(&rt);
+        return 1;
+    }
     uint64_t interval = back_limit + rt.window;
     {
-        /* Scan past the nominal window end: real gaps whose high endpoint
-           lies just beyond it are still found and reported (the boundary is
-           an artifact).  In quarter mode the extension also guarantees a
-           visible container for every in-window gap.  24·logbase ≈ 6 visible
-           spacings in the uncovered region. */
-        uint64_t ext = (uint64_t)(24.0 * logbase);
-        interval += ext;
+        double ext_mult = legacy_geom ? 24.0 : 0.0;
+        const char *ev = getenv("GAP_HUNT_EXT");
+        if (ev && ev[0]) {
+            double v = atof(ev);
+            if (v < 0.0 || v > 64.0) {
+                fprintf(stderr, "[GAP_HUNT] GAP_HUNT_EXT=%s out of range "
+                        "(0..64 logbase units)\n", ev);
+                crt_runtime_free(&rt);
+                return 1;
+            }
+            ext_mult = v;
+        }
+        interval += (uint64_t)(ext_mult * logbase);
     }
     if (g_quarter) {
         halfclass_set_quarter(1);

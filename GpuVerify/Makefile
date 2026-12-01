@@ -17,7 +17,7 @@ SRC_CU := src/host.cu src/prp_kernel.cu src/sieve_kernel.cu
 OBJS := $(OBJ)/main.o $(OBJ)/parse.o $(OBJ)/host.o $(OBJ)/prp_kernel.o \
         $(OBJ)/sieve_kernel.o
 
-.PHONY: all clean test test-cli test-parser test-mont
+.PHONY: all clean test test-cli test-parser test-mont test-prp
 
 all: $(BIN)
 
@@ -50,6 +50,13 @@ $(OBJ)/test_parse: tests/test_parse.c src/parse.c src/parse.h src/gv.h | $(OBJ)
 
 test-mont: bin/test_mont
 	./bin/test_mont
+
+test-prp: bin/test_prp
+	./bin/test_prp
+
+bin/test_prp: tests/test_prp.c $(OBJ)/host.o $(OBJ)/prp_kernel.o $(OBJ)/sieve_kernel.o | $(OBJ)
+	$(CC) $(CFLAGS) -c -o $(OBJ)/test_prp.o tests/test_prp.c
+	$(NVCC) -o $@ $(OBJ)/test_prp.o $(OBJ)/host.o $(OBJ)/prp_kernel.o $(OBJ)/sieve_kernel.o $(LDLIBS)
 
 bin/test_mont: tests/test_mont.cu src/mont.cuh src/gv.h | $(OBJ)
 	$(NVCC) $(NVFLAGS) -o $@ tests/test_mont.cu $(LDLIBS)

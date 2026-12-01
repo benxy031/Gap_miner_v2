@@ -66,11 +66,91 @@ static int check_endpoints_gpu(mpz_t start, mpz_t end, int *failed)
     return GV_OK;
 }
 
+static int check_interval_cpu(mpz_t start, uint64_t gap, uint32_t pmax,
+                              uint64_t *witness_offset)
+{
+    const uint64_t segment_size = 32768;
+    if (gap < 3) return GV_OK;
+    uint64_t total = (gap - 1) / 2;
+    if (mpz_cmp_ui(start, pmax) < 0) {
+        uint64_t first = mpz_get_ui(start);
+        if (gap <= (uint64_t)pmax - first)
+            pmax = (uint32_t)(first + gap);
+    }
+    const uint32_t *primes = NULL;
+    int nprimes = 0;
+    if (gv_get_primes(pmax, &primes, &nprimes) != 0) {
+        fprintf(stderr, "gpuverify: CPU interval sieve prime generation failed\n");
+        return GV_RUNTIME_ERROR;
+    }
+    uint64_t *next = nprimes ? malloc((size_t)nprimes * sizeof(*next)) : NULL;
+    uint8_t *marks = malloc((size_t)segment_size);
+    if ((nprimes && !next) || !marks) {
+        fprintf(stderr, "gpuverify: out of memory preparing CPU interval sieve\n");
+        free(next);
+        free(marks);
+        return GV_RUNTIME_ERROR;
+    }
+
+    for (int i = 0; i < nprimes; i++) {
+        uint32_t p = primes[i];
+        if (p == 2) {
+            next[i] = UINT64_MAX;
+            continue;
+        }
+        uint64_t r = mpz_fdiv_ui(start, p);
+        uint64_t k = (p - r) % p;
+        if (k & 1U) k += p;
+        if (k == 0 || (mpz_cmp_ui(start, p) < 0 &&
+                       k == p - mpz_get_ui(start)))
+            k += 2ULL * p;
+        next[i] = k / 2 - 1;
+    }
+
+    mpz_t candidate;
+    mpz_init(candidate);
+    int verdict = GV_OK;
+    for (uint64_t base = 0; base < total;) {
+        uint64_t count = total - base;
+        if (count > segment_size) count = segment_size;
+        memset(marks, 0, (size_t)count);
+        for (int i = 0; i < nprimes; i++) {
+            uint64_t index = next[i];
+            while (index < base + count) {
+                marks[index - base] = 1;
+                index += primes[i];
+            }
+            next[i] = index;
+        }
+        for (uint64_t i = 0; i < count; i++) {
+            if (marks[i]) continue;
+            uint64_t off = 2 * (base + i + 1);
+            mpz_add_ui(candidate, start, off);
+            if (gv_bpsw(candidate)) {
+                *witness_offset = off;
+                verdict = GV_PRIME_BETWEEN;
+                goto done;
+            }
+        }
+        base += count;
+    }
+done:
+    mpz_clear(candidate);
+    free(next);
+    free(marks);
+    return verdict;
+}
+
 static int check_interval(mpz_t start, uint64_t gap, uint32_t pmax,
                           int cpu_only, int verbose, uint64_t *witness_offset)
 {
     *witness_offset = 0;
-    if (cpu_only || mpz_cmp_ui(start, 2) == 0) {
+    if (cpu_only && mpz_cmp_ui(start, 2) != 0) {
+        if (verbose)
+            printf("interval: CPU sieve + BPSW scan\n");
+        return check_interval_cpu(start, gap, pmax, witness_offset);
+    }
+    if (mpz_cmp_ui(start, 2) == 0) {
         mpz_t candidate;
         mpz_init(candidate);
         uint64_t off = mpz_cmp_ui(start, 2) == 0 ? 1 : 2;

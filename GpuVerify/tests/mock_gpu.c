@@ -13,6 +13,18 @@ static int failing(const char *stage)
     return mode && strcmp(mode, stage) == 0;
 }
 
+int gv_get_primes(uint32_t pmax, const uint32_t **primes_out, int *count_out)
+{
+    static const uint32_t primes[] = {2, 3, 5, 7, 11, 13, 17, 19};
+    if (failing("cpu_sieve")) return -1;
+    int count = 0;
+    while (count < (int)(sizeof(primes) / sizeof(primes[0])) &&
+           primes[count] <= pmax) count++;
+    *primes_out = primes;
+    *count_out = count;
+    return 0;
+}
+
 int gv_gpu_init(void)
 {
     return 0;

@@ -34,6 +34,7 @@ __global__ void prp_kernel(const uint32_t *__restrict__ data,
         m1[i] = src[4 * N32 + i];
     }
     const uint32_t *mm = meta + (size_t)tid * 4;
+    int limbs = N32 >= 256 ? (int)mm[0] : N32;
     int s = (int)mm[1];
     int bl = (int)mm[2]; /* bit length of d */
     uint32_t np0 = mm[3];
@@ -45,15 +46,15 @@ __global__ void prp_kernel(const uint32_t *__restrict__ data,
 
     /* y = 2^d mod n */
     for (int bit = bl - 2; bit >= 0; bit--) {
-        mont_sqr<N32>(y, y, n, np0);
+        mont_sqr<N32>(y, y, n, np0, limbs);
         if ((d[bit >> 5] >> (bit & 31)) & 1)
-            mont_mul<N32>(y, y, m2, n, np0);
+            mont_double<N32>(y, n, limbs);
     }
 
-    bool ok = limb_eq<N32>(y, m1) || limb_eq<N32>(y, mn1);
+    bool ok = limb_eq<N32>(y, m1, limbs) || limb_eq<N32>(y, mn1, limbs);
     for (int i = 1; i < s && !ok; i++) {
-        mont_sqr<N32>(y, y, n, np0);
-        if (limb_eq<N32>(y, mn1)) {
+        mont_sqr<N32>(y, y, n, np0, limbs);
+        if (limb_eq<N32>(y, mn1, limbs)) {
             ok = true;
             break;
         }

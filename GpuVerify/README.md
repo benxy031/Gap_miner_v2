@@ -49,6 +49,8 @@ make            # -> bin/gpuverify, RTX 3070 (sm_86); override with ARCH=sm_XX
 make test       # GPU selftest and CLI failure-path tests (no DB needed)
 make test-cli   # CLI CPU/GPU and fault-injection tests
 make test-parser
+make test-mont  # GPU Montgomery arithmetic vs GMP
+make test-prp   # GPU strong PRP decisions vs GMP through 8193 bits
 ```
 
 Requirements: CUDA toolkit (nvcc 12.x), GMP dev (`libgmp-dev`), Linux.
@@ -66,8 +68,8 @@ Requirements: CUDA toolkit (nvcc 12.x), GMP dev (`libgmp-dev`), Linux.
 ./bin/gpuverify sweep --db allgaps.sql --min-digits 400 --max-digits 9864 \
     --out sweep.log
 
-# full CPU-only check, including the interval
-./bin/gpuverify verify --expr 101 --gap 2 --cpu
+# full CPU-only check, including the interval; optionally set sieve depth
+./bin/gpuverify verify --expr 101 --gap 2 --cpu --pmax 100000
 
 # throughput measurement
 ./bin/gpuverify bench --bits 4096 --count 5000
@@ -82,14 +84,14 @@ Flags (see also `--help`):
 | `--db FILE` | – | allgaps.sql for sweep |
 | `--min-digits` / `--max-digits` | 0 / 0 | row filter |
 | `--with-interval` | off | also check the gap interval in sweep |
-| `--pmax P` | 1048576 | largest sieving prime for GPU interval scans; unused with `--cpu` |
+| `--pmax P` | 1048576 | largest sieving prime for CPU and GPU interval scans; 0 disables CPU sieving |
 | `--limit K` / `--skip K` | 0 / 0 | process rows [skip, skip+limit) |
 | `--cpu` | off | skip the GPU; use GMP BPSW for endpoints and requested intervals |
 | `--cpu-max-digits D` | 200000 | CPU rows above D digits are skipped |
 | `--out LOG` | stdout | sweep failure log |
 
-`--cpu` checks every odd interior candidate with GMP; it may be much slower
-than the GPU sieve. A sweep returns 0 when all selected rows were processed,
+`--cpu` uses a segmented CPU sieve followed by GMP BPSW on each survivor;
+for a start of 2 it checks the interior directly. A sweep returns 0 when all selected rows were processed,
 including rows correctly identified as invalid, 4 when any selected row was
 skipped or could not be fully checked, and 5 on an operational failure.
 Its `interval_skipped` and `errors` counters report incomplete and failed
@@ -119,31 +121,41 @@ data/bench_results.txt  measured throughput and sweep projection
   Without `--cpu`, a requested interval above that limit is reported as
   `UNVERIFIED`; explicitly use `--cpu` to scan it on the CPU.
 * Montgomery constants (`R`, `mont(2)`, `mont(N-1)`, `mont(1)`, `np0`) are
-  derived with GMP per candidate; the kernel reads the exponent bits of
-  `d = (N-1)/2^s` straight from the modulus.
+  derived with GMP per candidate. For buckets of 256 limbs and larger,
+  arithmetic uses the actual limb count rather than the padded buffer width.
+  The kernel reads exponent bits from the prepared `d = (N-1)/2^s`.
 * The interval sieve marks even offsets `k` (`N+k` odd) with small primes;
   the host precomputes each prime's first hit so the kernel never sees big
   integers, and skips the degenerate `N+k == p` mark (the candidate would
   be the prime p itself).
 
-## Measured (RTX 3070, idle GPU, v1 kernel)
+## Measured (RTX 3070)
 
-```
-  bits   PRP/s       256: 87074   512: 79588  1024: 17460
-                      2048: 1388   4096: 82    8192: 3
-                      16384: <0.15 (scaling collapses, see below)
-```
+The base-2 exponentiation uses modular doubling rather than a Montgomery
+multiplication for set exponent bits. On 2026-11-30, interleaved runs of
+`/usr/bin/time -p ./bin/gpuverify bench --bits 4096 --count 128` took
+21.00 s before and 12.75 s after the change (about 65% more throughput).
+At 2048 bits, the same test took 1.58–1.67 s before and 0.92–0.93 s after.
+At 8192 bits, two candidates took 45.06 s before and 27.27 s after.
+These are synthetic batches, not endpoint-sweep throughput.
 
-Projected full-DB endpoint sweep (94,911 rows, 400..9,864 digits):
-**≈ 2.5 h** on an idle GPU. The 7,000–9,864-digit bucket dominates
-(135 of 149 min). See `data/bench_results.txt` for the per-bucket table.
+An additional exact-limb-width optimization measured on 2026-11-30 used
+two candidates per batch: at 4253 bits, 14.52 s before and 3.69 s after;
+at 6144 bits, 20.29 s before and 10.76 s after. Savings depend on how much
+the number would otherwise be padded; these measurements are not a full
+database projection.
+
+The `bench` and `sweep` built-in timers use CPU time, not wall time; use
+`/usr/bin/time` for elapsed-time measurements. The earlier full-DB 2.5-hour
+projection was not supported by measured sweep times and should not be used.
+The sweep tests only two endpoints per GPU batch; GPU occupancy and CPU BPSW
+confirmation materially affect its actual throughput.
 
 ## Known limits / next steps
 
-* **v1 kernel collapses ≥ 8,192 bits** (one thread per candidate, local
-  memory). The highest-leverage optimization is a TPI-style
-  warp-per-candidate CIOS like the miner's `tools/mr128_kernel.cuh`
-  (expected 10–100× in the top bucket).
+* **Large-number GPU throughput remains poor** (one thread per candidate,
+  local memory). Cooperative multi-thread arithmetic and batching across
+  rows are possible future improvements; their benefit is not yet measured.
 * Rows > 9,864 digits (16,110 of them) are CPU BPSW only; by default their
   requested intervals are reported as skipped, not valid. Explicit `--cpu`
   interval scans can be extremely slow. `--cpu-max-digits` guards the tail

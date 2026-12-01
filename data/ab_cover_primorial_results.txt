@@ -1,0 +1,88 @@
+# ab_cover_primorial 20261201T113149Z ref=shift450_p67_covermax_m30.txt windows=102400 merits=12 passes=1 device=0 git=d7cd4cde
+=== shift450_p67_covermax_m30 (102400 windows/arm, 1 pass(es), device 0) ===
+variant       M    gaps   win/s  secs/arm   gaps/s  yield/1kwin           vs ref
+ref          12     239    6301      16.6   14.377         2.33                -
+rand         12      51    6455      16.2    3.144         0.50     0.22 +- 0.03
+prim         12      30    6542      16.0    1.874         0.29     0.13 +- 0.03
+prim_d210    12      25    6587      15.9    1.570         0.24     0.11 +- 0.02
+cover quality (survivors in [1,gap_target]; fewer = lighter):
+  ref         1101
+  rand        1385
+  prim        1651
+  prim_d210   3356
+raw arms: /tmp/acp_rec/arms/arms.tsv   covers: /tmp/acp_rec/covers   logs: /tmp/acp_rec/arms/*.log
+
+# ab_cover_primorial 20261201T111945Z ref=shift450_p67_covermax_m30.txt windows=409600 merits=16 passes=2 device=0 git=d7cd4cde
+=== shift450_p67_covermax_m30 (409600 windows/arm, 2 pass(es), device 0) ===
+variant       M    gaps   win/s  secs/arm   gaps/s  yield/1kwin           vs ref
+ref          16      50    8256      50.0    1.000         0.12                -
+rand         16       6    8359      49.4    0.122         0.01     0.12 +- 0.05
+prim         16       0    8476      48.7    0.000         0.00              n/a
+prim_d210    16       1    8470      48.7    0.021         0.00     0.02 +- 0.02
+candidates in [1,gap_target] per cover (fewer = fewer MR tests):
+  ref         1101
+  rand        1101
+  prim        1651
+  prim_d210   3356
+raw arms: /tmp/acp_m16/arms/arms.tsv   covers: /tmp/acp_m16/covers   logs: /tmp/acp_m16/arms/*.log
+
+# ab_cover_primorial 20261201T112641Z ref=shift450_p67_covermax_m30.txt windows=102400 merits=12,14 passes=1 device=0 git=d7cd4cde (VARIANTS=ref rand prim prim_d210 for m12/14 in /tmp/acp_sweep2; m18 below from the 3-arm sweep)
+=== shift450_p67_covermax_m30 (102400 windows/arm, 1 pass(es), device 0) ===
+variant       M    gaps   win/s  secs/arm   gaps/s  yield/1kwin           vs ref
+ref          12     239    6227      16.8   14.192         2.33                -
+rand         12      51    6407      16.3    3.121         0.50     0.22 +- 0.03
+prim         12      30    6503      16.1    1.861         0.29     0.13 +- 0.03
+prim_d210    12      25    6553      16.0    1.562         0.24     0.11 +- 0.02
+ref          14      54    7405      14.2    3.793         0.53                -
+rand         14       7    7563      13.9    0.503         0.07     0.13 +- 0.05
+prim         14       2    7702      13.7    0.146         0.02     0.04 +- 0.03
+prim_d210    14       2    7753      13.6    0.147         0.02     0.04 +- 0.03
+candidates in [1,gap_target] per cover (fewer = fewer MR tests):
+  ref         1101
+  rand        1101
+  prim        1651
+  prim_d210   3356
+raw arms: /tmp/acp_sweep2/arms/arms.tsv   covers: /tmp/acp_sweep2/covers   logs: /tmp/acp_sweep2/arms/*.log
+
+# ab_cover_primorial 20261201T113223Z ref=shift1017_p130_lex_m30.txt windows=4096 merits=10 passes=1 device=0 git=d7cd4cde
+=== shift1017_p130_lex_m30 (4096 windows/arm, 1 pass(es), device 0) ===
+variant       M    gaps   win/s  secs/arm   gaps/s  yield/1kwin           vs ref
+ref          10      83     811       5.4   15.342        20.26                -
+prim         10       1     971       4.6    0.219         0.24     0.01 +- 0.01
+cover quality (survivors in [1,gap_target]; fewer = lighter):
+  ref         1563
+  prim        2777
+raw arms: /tmp/acp_p130/arms/arms.tsv   covers: /tmp/acp_p130/covers   logs: /tmp/acp_p130/arms/*.log
+
+# ab_cover_primorial 20261201T113554Z ref=shift450_p67_covermax_m30.txt windows=102400 merits=12,16 passes=2 device=0 git=d7cd4cde (default config)
+=== shift450_p67_covermax_m30 (102400 windows/arm, 2 pass(es), device 0) ===
+variant       M    gaps   win/s  secs/arm   gaps/s  yield/1kwin           vs ref
+ref          12     239    6228      16.8   14.224         2.33                -
+rand         12      51    6430      16.3    3.128         0.50     0.22 +- 0.03
+prim         12      30    6542      16.0    1.873         0.29     0.13 +- 0.03
+prim_d210    12      25    6553      16.0    1.561         0.24     0.11 +- 0.02
+ref          16      14    8249      12.8    1.095         0.14                -
+rand         16       1    8326      12.7    0.079         0.01     0.07 +- 0.07
+prim         16       0    8408      12.6    0.000         0.00              n/a
+prim_d210    16       0    8467      12.5    0.000         0.00              n/a
+cover quality (survivors in [1,gap_target]; fewer = lighter):
+  ref         1101
+  rand        1385
+  prim        1651
+  prim_d210   3356
+raw arms: /tmp/acp_default/arms/arms.tsv   covers: /tmp/acp_default/covers   logs: /tmp/acp_default/arms/*.log
+
+# ab_cover_primorial 20261201T113901Z ref=shift450_p67_covermax_m30.txt windows=102400 merits=18 passes=1 device=0 git=d7cd4cde
+=== shift450_p67_covermax_m30 (102400 windows/arm, 1 pass(es), device 0) ===
+variant       M    gaps   win/s  secs/arm   gaps/s  yield/1kwin           vs ref
+ref          18       3    8889      11.9    0.253         0.03                -
+rand         18       0    8960      11.8    0.000         0.00              n/a
+prim         18       0    8969      11.8    0.000         0.00              n/a
+prim_d210    18       0    8939      11.8    0.000         0.00              n/a
+cover quality (survivors in [1,gap_target]; fewer = lighter):
+  ref         1101
+  rand        1385
+  prim        1651
+  prim_d210   3356
+raw arms: /tmp/acp_m18/arms/arms.tsv   covers: /tmp/acp_m18/covers   logs: /tmp/acp_m18/arms/*.log
+

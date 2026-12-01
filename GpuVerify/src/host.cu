@@ -111,9 +111,9 @@ static void gv_mont_prepare(mpz_t n, int bucket, gv_mont_params *p,
         p->np0 = 0;
     mpz_clear(mod);
 
-    /* mont(1) = 2^(32*bucket) mod n (the kernel's Montgomery R uses the
-     * padded width, not the exact limb count) */
-    mpz_setbit(R, 32 * bucket);
+    /* Large buckets use the actual limb count for Montgomery arithmetic. */
+    int mont_limbs = bucket >= 256 ? L : bucket;
+    mpz_setbit(R, 32 * mont_limbs);
     mpz_mod(R, R, n);
     /* mont(2) = 2R mod n */
     mpz_mul_ui(m2, R, 2);

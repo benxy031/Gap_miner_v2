@@ -694,6 +694,7 @@ GPU_MARK_SPLIT=0 FUSED_GPU=1 ./bin/gapminer \
 make bin/bench_mark WITH_CUDA=1      # GPU mark-kernel cost model (see docs/MARK_SPLIT_RESULT.md)
 ./bin/bench_mark --primes 2000000 --rows 8 --window 10175
 scripts/ab_shift_compare.sh          # accepted blocks / qualifying gaps per hour, two shifts
+scripts/ab_cover_primorial.sh <crt>  # covered-vs-primorial-vs-random cover yield in --gap-hunt
 
 # ── Arithmetic backend ceilings: would a different multiply carrier pay? ────
 make bin/cuda_int_throughput WITH_CUDA=1   # build (same pattern as bin/bench_mark)
@@ -1245,6 +1246,165 @@ so the per-candidate comparison is even closer.  His `--minc` is one work
 unit: 200M never finishes its sieve phase in a 7-minute arm, 20M does.
 Raw record: `data/hunt_gpu_bench_results.txt`.  Needs the GPU to itself.
 
+## GAP_HUNT — primorial (m·P#/d) shape vs our optimized cover
+
+`scripts/ab_cover_primorial.sh <reference-cover>` answers "should the hunt
+grow a primorial mode?" before any mode code exists: it runs the SAME walk
+(same geometry, deep sieve, MR kernel and anchor) over covers that differ only
+in the residue column.  Arms: `ref` (the cover as given), `rand` (random
+residues over the same primes - the null), `prim` (every covered prime carries
+one shared class, so the base is `0 mod p` for the whole set, i.e. his
+`m·491#/d` centre with `d = 1`) and `prim_d210` (the same with 3,5,7 dropped -
+his `-d 210`, where the small primes divide the divisor instead of covering).
+Twins are built with `tools/cover_variants.py` from the reference's own
+`n_primes`/`shift`/`merit`, and the prime lists are diffed first: a reference
+that is not the first N primes is rejected rather than silently confounded.
+
+Each arm is a fresh walk from `k = 0` for `GAP_HUNT_KMAX` windows (whole walk
+batches, ABBA order), so every arm scans the same `k` range and the gap set is
+deterministic - only the wall time carries noise.  The metric is verified gaps
+per second at the same `--gap-hunt-min-merit M`; `M` is a work parameter (it
+sets the jump2 chain stop distance), so each `M` needs its own arms.
+
+```sh
+WINDOWS=409600 MERITS="16" PASSES=2 \
+    scripts/ab_cover_primorial.sh data/crt/m23/shift450_p67_covermax_m30.txt
+```
+
+(The bare `scripts/ab_cover_primorial.sh <cover>` default is 102400 windows at
+m12 and m16, two ABBA passes - about 4 minutes on a 3070.)
+
+Env: `WINDOWS` (default 102400, multiple of the 1024-window walk batch; fewer
+windows give no m16 signal at all - 20480 returned 0 gaps for every arm),
+`MERITS` (default `"12 16"`), `PASSES` (default 2), `DEV` (default 0), `OUT`
+(default `/tmp/ab_cover_primorial`), `VARIANTS`, `RAND_SEED`,
+`RECORD=1` to append to `data/ab_cover_primorial_results.txt`.
+Error bars are Poisson on the deduplicated gap count, which overstates the
+spatial variance of a quasi-random walk - read them as a floor.  Needs the GPU
+to itself.
+
+Measured 2026-12-01, devbox RTX 3070, `shift450_p67_covermax_m30.txt`
+(67 primes, `gap_target` 14681, window 29362), gaps found per arm.  The table
+below is on the pre-2026-12-01 (legacy) scan geometry, which is what the
+numbers in `data/hunt_gpu_bench_results.txt` also used; re-running under the
+introduced-below scan rule keeps the ranking and sharpens it (m12, 102400
+windows: ref 221, rand 29, prim 11, prim_d210 17).
+
+| arm | survivors | m12 | m14 | m16 (409600 win) | m18 |
+|---|---|---|---|---|---|
+| `ref` (cover_max) | 1101 | 239 | 54 | 50 | 3 |
+| `rand` | 1385 | 51 | 7 | 6 | 0 |
+| `prim` (d=1) | 1651 | 30 | 2 | 0 | 0 |
+| `prim_d210` | 3356 | 25 | 2 | 1 | 0 |
+
+m12/m14/m18 are 102400 windows, one pass; m16 is 409600 windows, two ABBA
+passes.  Every arm returned the identical count in both m16 passes (50/50,
+6/6, 0/0, 1/1) and win/s repeated within 1 %, i.e. the walk is deterministic
+in `k`: these are cover-quality differences, not sampling noise.  At m16 that
+is **ref 1.00 gaps/s vs rand 0.12 (x0.12 +- 0.05) vs prim 0.00 vs prim_d210
+0.02 (x0.02 +- 0.02)**, while the primorial arms are slightly FASTER per
+window (8476 vs 8256 win/s) - their loss is cover quality, not throughput.
+The 102400-window default reproduces the same ordering at both thresholds
+(m12 239/51/30/25, m16 14/1/0/0).
+
+Two readings, both consistent with the table: cover_max's gain is *placement*,
+not survivor count (`rand` carries MORE survivors, 1385 vs 1101, and still
+loses 8x at m16), and the primorial shape is worse than random placement at
+every threshold where both were measured.
+
+The same script on the fleet's record-hunt geometry
+(`shift1017_p130_lex_m30.txt`, 130 primes) is even more one-sided: 4096
+windows at m10 gave **ref 83 gaps vs `prim` 1 (x0.01)**, with `prim` running
+faster (971 vs 812 win/s) and carrying 2777 survivors against 1563.  Both
+shifts therefore agree: the primorial class is a weaker cover, not a faster
+search.  The likely reason (inference, not measured): his shape guarantees a
+long composite run only around one centre - `cover_variants` reports a longest
+covered run of 335 inside a 29362-offset window for `prim` - while a merit-16
+gap needs ~7800 consecutive adders, so the centre buys nothing at that length
+and the 50 % heavier survivor set costs extra MR.  `cover_max` instead fills
+the whole designed `[1, gap_target)` region (92.5 % of it).
+
+Consequence: a primorial hunt mode would run this same walk on this same
+hardware, so it cannot win where its cover loses by an order of magnitude - the
+answer to "should we add an m*P#/d mode" is no, on the devbox geometry.
+Caveats still open: the record-hunt threshold m20 is below the resolution of
+this test at shift 450 (204800 windows gave 0 gaps for BOTH `ref` and `prim`,
+and m18 is the deepest threshold with >1 event per 100k windows, so m20 here
+is uninformative rather than evidence for the primorial shape), and a larger
+shift shrinks `back_limit` relative to the window.  Re-run with
+`MERITS`/`WINDOWS` on the cover that is actually deployed before rejecting a
+mode for a specific shift.
+
+## GAP_HUNT — scan length (2026-12-01)
+
+The hunt scans `[b_k - back_limit, b_k - back_limit + interval)` per window.
+Only the designed region `[1, gap_target)` of the file's window is prime-poor;
+everything past it is covered at the natural density.  The geometry used to
+scan `2*gap_target + 24*logbase` on top of `back_limit`, i.e. the designed
+region plus a second, undesigned copy of it plus a 24-spacing extension.
+Measured 2026-12-01 (devbox RTX 3070, fixed `GAP_HUNT_KMAX` ranges, 2 ABBA
+passes, `bin/test_gap_hunt` bad=0 on the emitted sets):
+
+| cover / threshold | interval | gaps/s | best merit |
+|---|---|---|---|
+| `shift450_p67_covermax_m30`, m16 | 45202 -> 27579 | 1.14 -> **1.50** (x1.32) | 19.15 (same) |
+| `shift450_p67_covermax_m30`, m12 | 45202 -> 27579 | 14.7 -> **19.6** (x1.33) | 19.15 (same) |
+| `shift1017_p130_lex_m30`, m10 (81920 win) | 78215 -> 46443 | 19.1 -> **25.7** (x1.35) | 24.11 (same) |
+
+The second half of the window and the extension are not just less productive
+per adder, they are nearly empty: at shift1017 the 24-spacing extension carried
+**3.6 % of the gaps at mean merit 10.8 (max 12.9) for 27 % of the work**.  The
+new default keeps the whole designed region plus 18 spacings of room to close
+a long gap (`interval = back_limit + gap_target + 18*logbase`, or
+`ceil(min_merit*logbase) + 2*logbase` when that is longer).  On the same 81920
+windows and gate the tail is untouched:
+
+| threshold | new | legacy | kept | rate ratio |
+|---|---|---|---|---|
+| m>=10 | 1709 | 1862 | 91.8 % | x1.35 |
+| m>=12 | 394 | 411 | 95.9 % | x1.41 |
+| m>=14 | 111 | 111 | **100 %** | **x1.47** |
+| m>=16 | 34 | 34 | **100 %** | **x1.47** |
+| m>=18 | 12 | 12 | **100 %** | **x1.47** |
+| m>=20 | 3 | 3 | **100 %** | **x1.47** |
+
+i.e. the trim costs only short gaps near the gate and pays ~1.35-1.47x in
+volume at every threshold at or above merit 14, with the top three merits and
+the emitted set a strict subset of the old one (0 new-only gaps across all
+arms).  This is the same principle the miner has always used - `worker_gpu.c`
+sizes each CRT window as `2 * needed_gap` at the LIVE merit, not at the file's
+design merit - so the hunt was the only path still scanning the design
+geometry regardless of the threshold it was asked for.  Aggressive trims are
+*not* safe: `GAP_HUNT_SCAN=<gap_target>` reaches x1.5-1.6 but a merit-17.5
+gap that starts late in the designed region can no longer close (measured:
+1 of 5 m>=16 events survived at shift1017), so 18 spacings of room is the
+documented compromise.
+
+- `GAP_HUNT_GEOM=legacy` restores the pre-2026-12-01 geometry exactly
+  (`interval = back_limit + 2*gap_target + 24*logbase`) - use it for work that
+  needs the old sampling geometry, e.g. comparing gap distributions with data
+  collected before this date.
+- `GAP_HUNT_SCAN=<adders>` overrides the span in either mode (1024..4*window);
+  the aggressive x1.5-1.6 figure is `GAP_HUNT_SCAN=14681` on the p67 file.
+- `GAP_HUNT_EXT=<logbase units>` adds an extension past the span (default 0;
+  24 under `legacy`).
+- The deeper hunt sieve still pays under the shorter scan: shift1017/m10 with
+  40960 windows, `--sieve-primes 10000000` measures 1319.8 vs 1235.1 win/s at
+  2M (+6.9 %, identical gap set), so the fleet recommendation to pass
+  `--sieve-primes 10000000` at shift1017 stands.  Going deeper does NOT: at
+  shift450/p67 10M measures 10167 and 32M 6763 win/s against 2M's 12231, because
+  the hunt streams one residue triple per sieve prime per window, so the table
+  traffic (not the marking work) is what a deep sieve costs.
+- **MR flight size now follows the geometry** (same 2026-12-01 pass).  With the
+  shorter scan a window is cheaper, so a fixed K=1024 flight no longer amortizes
+  the per-round floor at long arithmetic: shift1017/p130 m10 measures **K=1024
+  1230 -> K=2048 1361 -> K=4096 1429-1440 win/s (+16.5 %)**, shift720/p98 m16
+  **4466 -> 4936 -> 4965 (+11.2 %)**, shift1008/p129 m16 **2648 -> 3078 (+16.2 %)**,
+  while shift450/p67 m16 prefers 1024 (12238 vs 12006 at 4096, -1.9 %).  The
+  default is therefore derived from `logbase` (>= 800 -> 4096, >= 600 -> 2048,
+  else 1024) and `GAP_HUNT_BATCH` still pins it; the gap set is identical at
+  every K in every arm above (`test_gap_hunt` bad=0 on 854 gaps at K=4096).
+
 ## GAP_HUNT — standalone record-hunting mode
 
 `--gap-hunt` decouples gap discovery from Gapcoin's PoW: no headers, no
@@ -1566,7 +1726,7 @@ Verified: default K=2048 at shift507 with 2 workers (11.8k win/s) and with 3 wor
 | `GHDBG_DUMP_FILE` | `/tmp/ghdump_<k>.txt` | Destination of the `GHDBG_DUMP_K` dump. There is deliberately **no** "dump every window" mode: an earlier version of it wrote 8.1 GB in one run and took the editor down (`docs/BUILD_HYGIENE_INCIDENT.md`) |
 | `GHDBG_SUBMIT` | off | Prints, once per process, the first `gpu_fermat_submit*` call with `count > 100000` together with the context's real `max_batch`. Use it to catch a stale-object/macro mismatch that would silently drop candidates |
 | `GAPDEBUG` | off | CRT gap diagnostics (HALF_CLASS and full-class modes): for every emitted gap, log to stderr the window class, gap class endpoints, and the interior candidates with their MR flags; in HALF_CLASS mode also logs `[HIDDBG]` hidden-class resolution counters (candidates tested / primes found per resolved interval). Used to trace false-gap regressions; verbose — development only |
-| `GAP_HUNT_BATCH` | `1024` | GAP_HUNT windows per accumulated MR batch (`1..4096`; raised 32 → 64 on 2026-09-15, 64 → 128 on 2026-09-17, **64 → 512 on 2026-09-18**, 512 → 1024 on 2026-09-21, 1024 → 4096 on 2026-10-07). **The K lever is FLAT: K=1024 1097 · K=2048 1089 · K=4096 1092 win/s (2026-09-22, dev 3070, shift998 `p128_covermax_m40`, min-merit 20, 45 s arms)** and re-measured 2026-10-07 (shift507 `p74_lex_m30` m16, KMAX=131072, self-tuned prefetch, so the fill is no longer the other bottleneck): **K=1024 8085.6 vs K=2048 7890 win/s** — the +32.5 % that 512 → 1024 bought does not continue, because the in-walk MR rate is batch-independent above a ~6k-candidate round (the standalone `bench_fermat` batch curve does not transfer: the per-round launch/alloc overheads it measures are overlapped in the walk) while VRAM doubles per K step. Default stays 1024. Note the 2026-09-22 arms above ran against a ceiling of 1024 (the file still said 1024 until 2026-10-07), so they measured K=1024 three times; the 2026-10-07 re-measurement is the first with a real 2048. `GAP_HUNT_BATCH` above the ceiling now reports the clamp on stderr instead of silently truncating (2026-10-07). The two flight structs are `static` (at MAX=4096 each is ~12 MB of BSS). Full sweep on the quiet dev GPU with the mode-aware bound below (jump2 on, min-merit 19, fixed k range 0..65535, emitted sets identical): shift507 **2452 (K=64) → 3156 (128) → 3601 (256) → 3824 win/s (512), +56%**; shift1017 **881 (128) → 1001 (256) → 1172 win/s (512), +33%**. Non-vacuous parity at min-merit 16 over k∈[0,131072): **15 gaps, set-identical** at K=512 vs K=64, 3434.6 vs 2291.8 win/s (**+49.9%**). A chain round pays a ~4 ms per-launch floor in the CGBN MR kernel, so more windows per round = cheaper rounds. **Device-memory cost is now `2 × cand_cap_per_window × K × limbs × 8 B`**, where `cand_cap_per_window` is the MEASURED survivor density (see `GPU_EXTRACT_CAND_CAP`: `max(4096, odd_interval/8)` at the first window, then 4× the measured count), printed by the walk banner as `vram_est=<MB>`. **Right-sized 2026-09-21 (the same change as the mining path):** the old formula reserved one slot per odd position, so shift1017 K=512 reported **6407 MB** and really used ≈7.3/8 GB; it now reports **967 MB** (an 8× honest correction) and K=1024 = **1934 MB**, which is why the old "on an 8 GB card at shift ≥ 1000 use `GAP_HUNT_BATCH=256`" advice no longer applies. Measured walk rate at shift998 `p128_covermax_m40`, min-merit 20, ABBA 40 s arms on the dev 3070: **K=128 773 win/s → K=512 971-1019 → K=1024 1025 win/s (+32.5% vs K=128)** — the K lever that the VRAM bound had blocked is now usable on an 8 GB card. Still fail-closed: an allocation failure is visible (`gpu_sieve: cands[0] alloc: out of memory`) and stops the walk, and a window denser than the reserved capacity GROWS the buffer loudly instead of dropping survivors. **Default raised 512 → 1024 (2026-09-21)** on the strength of that measurement, and the batch is now **clamped to the card at start-up** (same rule as the mining chain: halve K, floor 128, until the candidate buffers fit the free VRAM minus a 256 MiB reserve, with a loud `[GAP_HUNT] GAP_HUNT_BATCH X -> Y (...)` line). Verified at the new default: `batch=1024 vram_est=1934MB`, 1063 win/s, no clamp, no OOM. A walker cannot see other walkers on the same card (separate processes), so the clamp divides by the *process's* free memory only — when stacking several walkers on one GPU, lower `GAP_HUNT_BATCH` for all but the first. **Host arrays right-sized (2026-09-22):** the walk's offsets/flags arrays used to be `candidate_capacity × K`/per-adder (~16× oversized at shift998: `cumcap=48,380,928` at K=512), now the same survivor-density rule as the device buffers with the sieve pinned to it (`cumcap=6,046,720` at K=1024, i.e. 97 MB instead of 1.55 GB); a dense window fails closed rather than overrunning the host array. Measured: a K=1024 walker peaks at **456 MB RSS** and 617 emitted gaps at `--gap-hunt-min-merit 10` validate `bad=0` with `test_gap_hunt`. An allocation failure is visible (`gpu_sieve: cands[0] alloc: out of memory`) and stops the walk; it never falls back silently. The batch is bounded by the mode: with the full-scan head (`GAP_HUNT_JUMP`/`GAP_HUNT_JUMP2` off) it is clamped per window to the MR context's REAL per-call cap. Batch 128 measures **+19.6%** (shift507 `p74_lex_m30`, min-merit 19, fixed k range 0..65536, quiet GPU: 64 → 2435.1/2450.5 win/s, 128 → 2917.3/2924.8 win/s) and the emitted gap set is batch-independent at that setting, but **the default stays 64** because the larger setting only pays off when the batch fits the MR context's real cap: at min-merit 16 over k∈[0,131145) the K=128 and K=64 chains both emitted the same 15 gaps while the full scan emitted 11 — that discrepancy turned out to be **build hygiene, not gap logic** (a stale `gpu_adapter.o` carried the old 160000 candidate cap and every candidate past it was dropped silently; see `docs/BUILD_HYGIENE_INCIDENT.md`), and after the clean rebuild the same plain run gives 15/15 byte-identical to the chain. Batches are sized from the MR context's REAL per-call cap (`gpu_fermat_max_batch()`, printed as `mrcap=` in the walk banner), never from a compile-time macro: a stale object can carry an older cap and an oversize batch is then truncated silently (see `docs/BUILD_HYGIENE_INCIDENT.md`). The walk auto-reduces the batch when the density estimate does not fit and the fill fails closed |
+| `GAP_HUNT_BATCH` | `1024` | GAP_HUNT windows per accumulated MR batch (`1..4096`; raised 32 → 64 on 2026-09-15, 64 → 128 on 2026-09-17, **64 → 512 on 2026-09-18**, 512 → 1024 on 2026-09-21, 1024 → 4096 on 2026-10-07). **The K lever is FLAT: K=1024 1097 · K=2048 1089 · K=4096 1092 win/s (2026-09-22, dev 3070, shift998 `p128_covermax_m40`, min-merit 20, 45 s arms)** and re-measured 2026-10-07 (shift507 `p74_lex_m30` m16, KMAX=131072, self-tuned prefetch, so the fill is no longer the other bottleneck): **K=1024 8085.6 vs K=2048 7890 win/s** — the +32.5 % that 512 → 1024 bought does not continue, because the in-walk MR rate is batch-independent above a ~6k-candidate round (the standalone `bench_fermat` batch curve does not transfer: the per-round launch/alloc overheads it measures are overlapped in the walk) while VRAM doubles per K step. Default stays 1024. Note the 2026-09-22 arms above ran against a ceiling of 1024 (the file still said 1024 until 2026-10-07), so they measured K=1024 three times; the 2026-10-07 re-measurement is the first with a real 2048. `GAP_HUNT_BATCH` above the ceiling now reports the clamp on stderr instead of silently truncating (2026-10-07). The two flight structs are `static` (at MAX=4096 each is ~12 MB of BSS). Full sweep on the quiet dev GPU with the mode-aware bound below (jump2 on, min-merit 19, fixed k range 0..65535, emitted sets identical): shift507 **2452 (K=64) → 3156 (128) → 3601 (256) → 3824 win/s (512), +56%**; shift1017 **881 (128) → 1001 (256) → 1172 win/s (512), +33%**. Non-vacuous parity at min-merit 16 over k∈[0,131072): **15 gaps, set-identical** at K=512 vs K=64, 3434.6 vs 2291.8 win/s (**+49.9%**). A chain round pays a ~4 ms per-launch floor in the CGBN MR kernel, so more windows per round = cheaper rounds. **Device-memory cost is now `2 × cand_cap_per_window × K × limbs × 8 B`**, where `cand_cap_per_window` is the MEASURED survivor density (see `GPU_EXTRACT_CAND_CAP`: `max(4096, odd_interval/8)` at the first window, then 4× the measured count), printed by the walk banner as `vram_est=<MB>`. **Right-sized 2026-09-21 (the same change as the mining path):** the old formula reserved one slot per odd position, so shift1017 K=512 reported **6407 MB** and really used ≈7.3/8 GB; it now reports **967 MB** (an 8× honest correction) and K=1024 = **1934 MB**, which is why the old "on an 8 GB card at shift ≥ 1000 use `GAP_HUNT_BATCH=256`" advice no longer applies. Measured walk rate at shift998 `p128_covermax_m40`, min-merit 20, ABBA 40 s arms on the dev 3070: **K=128 773 win/s → K=512 971-1019 → K=1024 1025 win/s (+32.5% vs K=128)** — the K lever that the VRAM bound had blocked is now usable on an 8 GB card. Still fail-closed: an allocation failure is visible (`gpu_sieve: cands[0] alloc: out of memory`) and stops the walk, and a window denser than the reserved capacity GROWS the buffer loudly instead of dropping survivors. **Default raised 512 → 1024 (2026-09-21)** on the strength of that measurement, and the batch is now **clamped to the card at start-up** (same rule as the mining chain: halve K, floor 128, until the candidate buffers fit the free VRAM minus a 256 MiB reserve, with a loud `[GAP_HUNT] GAP_HUNT_BATCH X -> Y (...)` line). Verified at the new default: `batch=1024 vram_est=1934MB`, 1063 win/s, no clamp, no OOM. A walker cannot see other walkers on the same card (separate processes), so the clamp divides by the *process's* free memory only — when stacking several walkers on one GPU, lower `GAP_HUNT_BATCH` for all but the first. **Host arrays right-sized (2026-09-22):** the walk's offsets/flags arrays used to be `candidate_capacity × K`/per-adder (~16× oversized at shift998: `cumcap=48,380,928` at K=512), now the same survivor-density rule as the device buffers with the sieve pinned to it (`cumcap=6,046,720` at K=1024, i.e. 97 MB instead of 1.55 GB); a dense window fails closed rather than overrunning the host array. Measured: a K=1024 walker peaks at **456 MB RSS** and 617 emitted gaps at `--gap-hunt-min-merit 10` validate `bad=0` with `test_gap_hunt`. An allocation failure is visible (`gpu_sieve: cands[0] alloc: out of memory`) and stops the walk; it never falls back silently. The batch is bounded by the mode: with the full-scan head (`GAP_HUNT_JUMP`/`GAP_HUNT_JUMP2` off) it is clamped per window to the MR context's REAL per-call cap. Batch 128 measures **+19.6%** (shift507 `p74_lex_m30`, min-merit 19, fixed k range 0..65536, quiet GPU: 64 → 2435.1/2450.5 win/s, 128 → 2917.3/2924.8 win/s) and the emitted gap set is batch-independent at that setting, but **the default stays 64** because the larger setting only pays off when the batch fits the MR context's real cap: at min-merit 16 over k∈[0,131145) the K=128 and K=64 chains both emitted the same 15 gaps while the full scan emitted 11 — that discrepancy turned out to be **build hygiene, not gap logic** (a stale `gpu_adapter.o` carried the old 160000 candidate cap and every candidate past it was dropped silently; see `docs/BUILD_HYGIENE_INCIDENT.md`), and after the clean rebuild the same plain run gives 15/15 byte-identical to the chain. Batches are sized from the MR context's REAL per-call cap (`gpu_fermat_max_batch()`, printed as `mrcap=` in the walk banner), never from a compile-time macro: a stale object can carry an older cap and an oversize batch is then truncated silently (see `docs/BUILD_HYGIENE_INCIDENT.md`). The walk auto-reduces the batch when the density estimate does not fit and the fill fails closed. **Re-measured 2026-12-01 under the post-trim scan (the default K is now geometry-derived: `logbase >= 800` -> 4096, `>= 600` -> 2048, else 1024; explicit `GAP_HUNT_BATCH` still pins it):** the K lever is NOT flat once the scan is short - shift1017/p130 m10 **K=1024 1230 -> 2048 1361 -> 4096 1429-1440 win/s (+16.5 %)**; shift720/p98 m16 4466 -> 4936 -> 4965 (+11.2 %); shift1008/p129 m16 2648 -> 3078 (+16.2 %); shift450/p67 m16 1024 12238 vs 2048 12218 / 4096 12006 (keep 1024 there, -1.9 % at 4096). Every arm emitted an identical gap set (ABBA passes, `test_gap_hunt` bad=0 on 854 gaps at K=4096), and K=512 is still worse everywhere (shift1017 1047 vs 1230 at 1024).  The earlier "flat" verdict (2026-09-22 shift998, 2026-10-07 shift507) was measured at the long scan geometry, where a window cost ~1.6x more and 1024 already filled the flight. |
 | `GAP_HUNT_QUARTER` | off | **FALSIFIED experiment** — 4-visible-class scan + on-demand hidden resolution (containment lemma, exact — parity-tested identical to full-class). At record thresholds (merit ≥ 15) the visible-gap trigger fires ~1.3×/window (visible gaps inherit the σ-tail with mean merit ≈ 8) and CPU resolution costs ~40 ms each → 46 win/s vs 893 full-class. Kept off; exact but not profitable |
 | `GAP_HUNT_PIN_OFFSETS` | on | Pin the hunt walker's survivor-offset slices (**ON**; `0` disables). The fill copies each window's survivor offsets to host memory and, in fill-pipeline mode, deliberately leaves those copies in flight, so a pageable destination serialises them through the driver's staging path. Measured 2026-10-29, dev RTX 3070, `shift720_p98_lex_m40`, `GAP_HUNT_BATCH=2048`, min-merit 40, ABBA, three pairs of 55 s arms: **+4.2% `win_s_avg`** (pin 6993.6/6866.2/6863.9 vs 6662.7/6620.0/6610.9; every pin-ON run above every pin-OFF run; a single pair drifts between +1.9% and +4.6%, so use pairs). Cost is `~2 x GAP_HUNT_BATCH x win_cap x 8 B` of non-pageable RAM (~104 MB at K=2048), which is why it stays switchable: `GAP_HUNT_PIN_OFFSETS=0` for small-RAM hosts |
 | `GAP_HUNT_KMAX` | none | Stop the walk at this k (tests/benchmarks) |
@@ -1577,6 +1737,7 @@ Verified: default K=2048 at shift507 with 2 workers (11.8k win/s) and with 3 wor
 | `GPU_SIEVE_EXTRACT_FUSED` | `1` | **Single-launch ordered extraction.** The parallel extract normally runs as three kernels (per-item counts → exclusive scan of block totals → write); with this set (default) they are fused into ONE kernel that computes each block's total, publishes it, walks backwards over its predecessors (classic decoupled lookback) to obtain an inclusive prefix as its base, and then writes. Output is bit-identical (the blocks are visited in `blockIdx` order, i.e. ascending odd position); the per-block states are epoch-tagged so an entry left over from the PREVIOUS extraction is recognised as "not published yet" rather than summed. Measured: extract **13.3 → 10.0 µs/window** (≈ +3.5 % end-to-end on top of `GAP_HUNT_PAIR`). Overflow is detected host-side (`slot_base + count > capacity`, exactly equivalent to the kernel's `slot >= max_batch`) because the fused launch writes the count from its last block while another block may set the flag afterwards. `GPU_SIEVE_EXTRACT_FUSED=0` restores the three-kernel sweep (both arms emit byte-identical records). |
 | `GAP_HUNT_PREFETCH` | self-tuned (floor `20`) | **Fill/scan overlap for the jump2 chain (`0..512`; `0` = off = the serial fill of 2026-10-02-and-earlier builds; unset = self-tuned).** The chain alternates two flight buffers; previously the host finished filling flight B *after* collecting flight A's MR results, so the sieve's `mark`+`extract` cost (~98 µs/window) was serialized with the MR round. With prefetch the fill of the next flight proceeds in N-window steps inside the `submit → collect` window, so it is hidden behind the GPU's MR kernel (measured 2026-10-02, merit 10 → 3116.6 (0) vs 3741.7 (20) = +20.0 %; merit 18 → 4735.8 (0) vs 5581.0 (20) = +17.8 %). **The quantum is now self-tuned (2026-10-07):** the fill runs inside the round, so it has exactly as many rounds as the current flight's chain takes (31 at shift507/m16/K=1024, `GAP_HUNT_TIMING` `rounds/1k-win`) to deliver the *next* flight's K windows — i.e. it has to move `K / rounds-per-flight` windows per round. A fixed quantum that misses that either starves the pipeline or becomes the round's critical path, and the balanced value moves with K, the window geometry and the merit threshold; the walk measures its own flight length and sets the quantum to `K / rounds-per-flight`, floored at 20. Measured 2026-10-07 (dev RTX 3070, shift507 `p74_lex_m30` m16, K=1024, KMAX=131072, interleaved same-binary arms, last-tick spread ±0.1 %): **auto 8085.6 vs fixed 20 → 7503.7 win/s = +7.75 %**, equal to the hand-tuned fixed 33 (8089.6) — the 2026-10-02 sweep that chose 20 predates the pair-folded fill of 2026-10-06 (and that sweep's 24+/32 arms measured a fill that then *extended* the round). Scaling check: K=512 → tuner floors at 20 (6883 fixed 16 loses to 7039 at 20), K=1024 → 33, K=2048 → ~61 (61/66 ≈ 7890 vs 7583 at a fixed 20); shift1017 m16 → floors at 20 (+0.26 % vs the old default, 33 only +0.5 %); shift507 m10 → picks 21 (+0.25 %, and correctly avoids the 33 that costs −2.5 %). Emitted sets are byte-identical to the pre-change binary (262144 windows, 37 records, `bin/test_gap_hunt` bad=0) in every arm, and `GAP_HUNT_TIMING` prints the active value as `pref-qty=`. Example: `GAP_HUNT_PREFETCH=32 ./bin/gapminer --gap-hunt --crt-file data/crt/m23/shift507_p74_lex_m30.txt --gap-hunt-min-merit 10` (pin the quantum and lose the self-tuning) |
 | `GAP_HUNT_RESIDUE_INCR` | **2** | **CRT residue amortization for the hunt walk** (`0` = off/full reduction, `1` = per-window step kernel, **`2` = folded m-step — default since 2026-10-03**). The walk is CRT-periodic (`wb_{k+1} = wb_k + P`): mode 2 leaves the device `base mod p` array ANCHORED at an earlier window and the mark kernels fold the step in themselves (`residue = cache + m*step mod p`, m = k − anchor, passed as a kernel scalar), so **no residue kernel runs per window at all**; mode 1 advances the cache with ONE add per prime per window (kernel `gpu_sieve_residues_step_kernel`). Either way the per-window Horner reduction over the base limbs is gone. That reduction is not small: measured with `GAP_HUNT_TIMING=1` (RTX 3070) it costs **103.8 µs/window at shift507/2M (40 % of the window) and ~1115 µs/window at shift1784/2M** — the biggest single sieve-stream item; mode 1's step kernel still streams `primes + step_mod_p + base_mod_p` (~56 µs at 507, ~350–725 µs at 1784), which is exactly what mode 2 removes (`resid=` 0.00 µs). Any k not at-or-after the anchor within the device's m limit (first fill, resume from state, jump, k regression) falls back to the full reduction, so a desynced cache can only cost time, never correctness. Byte-parity across ALL modes: `bin/test_gpu_sieve` (4 consecutive steps × odd/even step parities; step and folded identical; refuses without a cached step; wrong-m and beyond-limit controls) plus engine runs — shift507/2M 65536 windows / 930 gaps and shift1784/32M 8192 windows / 269 gaps, mode 0 = mode 1 = mode 2 byte-identical. Measured (ABBA): mode 1 vs full — shift507 m10 **+4.5 %** (3909.8 → 4084.3 win/s at 2M), shift1784 m21 +0.7 % at 2M; **the deep sieve only pays with amortized residues** (1784/m21 32M: 371–372 with mode 1 vs 332.0 full). Mode 2 vs mode 1: **1784/m21 32M +2.3 % (394.7/393.7 vs 385.4/385.3)**, wash at 507/2M and 1017/10M. Depth (1784/m21, folded): 2M ≈ 349, 8M 370, **32M 376–395, 64M 378**, 128M 357 win/s → `--sieve-primes 32000000` recommended (batch-to-batch spread ~±4 %; 32M vs 64M not resolved); shift507 m10 keeps the 2M default (deeper LOSES there); shift1017 m10 (fleet geometry) → `--sieve-primes 10000000` = **+4–5 %** (844/859 → 890/893 win/s; 32M 846 = wash). The built-in hunt default stays 2M — pass `--sieve-primes` explicitly for deep geometries. |
+| `GAP_HUNT_SCAN` | auto | **Scan length for the hunt walk** (adders, `1024..4*window`; unset = the 2026-12-01 rule `back_limit + gap_target + 18*logbase`).  The designed region `[1, gap_target)` is the only prime-poor part of the window; scanning `2*gap_target` plus `24*logbase` measured 45202 adders at shift450/p67 and 78215 at shift1017/p130, of which the part past `gap_target + 18*logbase` carried 3.6 % of the gaps at mean merit 10.8 (max 12.9) for 27 % of the work.  Shortening the span to `gap_target + 18*logbase` measures **x1.32-1.35 gaps/s at the gate and x1.47 at every threshold >= 14, with 100 % of the m>=14 tail kept** (81920 windows, shift1017/m10: 1709 vs 1862 gaps, m>=16 34 vs 34, best merit 24.11 in both, `test_gap_hunt` bad=0); a strict scan (`GAP_HUNT_SCAN=<gap_target>`) goes to x1.5-1.6 but loses the m>=16-19 tail (1 of 5 survived) and is therefore NOT the default.  Unset the override to return to the rule; `GAP_HUNT_GEOM=legacy` restores the pre-2026-12-01 geometry exactly. |
 | `GAP_HUNT_RESIDUE_CHECK` | off | Desync guard for `GAP_HUNT_RESIDUE_INCR`: every N amortized windows, recompute `base mod p` fully into scratch and compare on-device against the mode's own formula (mode 2 compares `cache + m*step`); ANY mismatch stops the walk fail-closed (prints differing-prime count and k; `GPU_SIEVE_RESIDUES_DEBUG=1` additionally prints the first mismatching prime). Costs one full residue sweep per N windows — use it to soak a new geometry, leave it off in production. Primes < 3 are skipped (the even prime's Barrett reciprocal is degenerate by design and no mark kernel reads it). |
 
 ## Build hygiene
@@ -2011,7 +2172,7 @@ invalid Payne rows as endpoint-composite / prime-between with witnesses.
 cd GpuVerify && make            # -> GpuVerify/bin/gpuverify
 ./bin/gpuverify verify --expr "10^19662 - 58727" --gap 161450
 ./bin/gpuverify sweep --db allgaps.sql --min-digits 400 --max-digits 9864
-./bin/gpuverify verify --expr 101 --gap 2 --cpu  # full CPU-only check
+./bin/gpuverify verify --expr 101 --gap 2 --cpu --pmax 100000  # CPU-only
 ```
 
 GPU verification is the default; `--cpu` defaults to off and checks the
@@ -2019,11 +2180,12 @@ endpoints and any requested interval with GMP without using a GPU. Sweep checks
 endpoints only by default; add `--with-interval` for the interval. A CUDA
 or I/O failure yields an error and a nonzero exit, never `VALID`; a requested
 interval that cannot be checked is reported as incomplete. CPU interval
-checks can be slow.
+checks use a segmented sieve before GMP. `--pmax` defaults to 1048576;
+the CPU and GPU sieves use primes up to `--pmax`. Pass `--pmax 0` to disable
+the CPU sieve.
 
-Measured on the idle RTX 3070: 87k PRP/s at 256-bit down to 3 PRP/s at
-8192-bit; the full 94,911-row endpoint sweep (400..9,864 digits) projects
-to **≈ 2.5 h**. Full docs, design notes and validation log:
+The former 2.5-hour endpoint-sweep projection is not a measured wall-clock
+result. Full docs, current measurements, design notes and validation log:
 [`GpuVerify/README.md`](GpuVerify/README.md).
 
 ## Project structure

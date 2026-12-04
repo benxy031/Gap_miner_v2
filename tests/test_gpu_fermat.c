@@ -181,9 +181,28 @@ static int run_gpu_fermat_device_path_test(void) {
     gmp_randinit_mt(rng);
     gmp_randseed_ui(rng, 0xD00D1234u);
 
-    /* AL=24/28 use scalar; AL=32 is the widest CGBN instance. AL=16 is the
-       hunt's 1024-bit width. Both 16 and 32 also have CIOS implementations. */
-    static const int limb_cases[] = {5, 10, 12, 16, 20, 24, 28, 32};
+    /* AL=24/28 use scalar. AL=16 is the hunt's 1024-bit width; 32 is the
+       widest default-build CGBN instance; 40/48/64 (2560/3072/4096-bit) exist
+       only in a GPU_BITS=4096 build, which is what the prime-gap-list audit
+       uses. Both 16 and 32 also have CIOS implementations. */
+    static const int limb_cases[] = {
+        5, 10, 12, 16, 20, 24, 28, 32,
+#if GPU_NLIMBS >= 40
+        40,
+#endif
+#if GPU_NLIMBS >= 48
+        48,
+#endif
+#if GPU_NLIMBS >= 64
+        64,
+#endif
+#if GPU_NLIMBS >= 96
+        96,
+#endif
+#if GPU_NLIMBS >= 128
+        128,
+#endif
+    };
     int all_ok = 1;
 
     for (size_t ci = 0; ci < sizeof(limb_cases) / sizeof(limb_cases[0]); ci++) {
@@ -555,7 +574,24 @@ static int run_gpu_fermat_pattern_test(void) {
         return 1;
     }
 
-    static const int limb_cases[] = {5, 10, 12, 16, 20, 24, 28, 32};
+    static const int limb_cases[] = {
+        5, 10, 12, 16, 20, 24, 28, 32,
+#if GPU_NLIMBS >= 40
+        40,
+#endif
+#if GPU_NLIMBS >= 48
+        48,
+#endif
+#if GPU_NLIMBS >= 64
+        64,
+#endif
+#if GPU_NLIMBS >= 96
+        96,
+#endif
+#if GPU_NLIMBS >= 128
+        128,
+#endif
+    };
     int all_ok = 1;
     uint32_t total_psp2 = 0;
 

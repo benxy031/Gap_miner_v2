@@ -1022,6 +1022,15 @@ make clean && make WITH_CUDA=1 WITH_CGBN_FERMAT=1
 # AL=5/10 use fixed unpadded TPI=2/4 respectively; AL=24/28 use the scalar
 # kernel. A smaller
 # GPU_BITS build rejects the shifts above GPU_BITS-256.
+# Beyond the mining shifts: GPU_BITS=4096 adds AL=40/48/64 (2560/3072/4096-bit)
+# and GPU_BITS=8192 adds AL=96/128 (6144/8192-bit), all at fixed TPI=8.  These
+# are for bulk base-2 MR on numbers the miner never sees (e.g. auditing an
+# external gap list's interiors); measured 2026-12-01 on an RTX 3070 with
+# bin/bench_fermat <AL> 4096 10: AL=32 (2048-bit) 107,031 tests/s,
+# AL=40 56,529, AL=48 35,457, AL=64 15,621, AL=96 3,898, AL=128 1,849
+# (8192-bit, 2,466 digits) - i.e. 1,600-25,000x the standalone GpuVerify
+# kernel at the same widths, and 0 mismatches / 0 false negatives vs GMP at
+# every one of those widths in ./bin/test_gpu_fermat.
 # verify the kernel against CPU/GMP ground truth (must show 0 mismatches):
 ./bin/test_gpu_fermat
 # Width-selection and adapter checks only (default: run the full suite):
@@ -1124,6 +1133,22 @@ only worth trying on multi-GPU hosts:
 ```bash
 GPU_SIEVE=1 GPU_SIEVE_BATCH=16 ./bin/gapminer --threads 1 --shift 26 --enable-gpu-fermat
 ```
+
+GPU odd-slot marking uses exact modular halving to find the first multiple:
+for `x = -remainder mod p`, the slot is
+`(x >> 1) + (x odd ? (p >> 1) + 1 : 0)`. This replaces inverse-by-two
+products and their modular divisions across the batch, row, pair and folded
+paths, without changing defaults or the marked set for normal sieve primes.
+It also fixes product overflow for wide divisors in the host-residue API:
+with `p=2^61-1`, a first hit at slot 8 previously marked slot 0 instead.
+This does not extend the range of the separate raw-base residue-reduction
+kernels.
+
+On the dev RTX 3070, ABBA runs of `bench_mark --primes 150000 --rows 8
+--window 17916 --iters 300 --chunks 5` measured row-mark kernel means
+196.71 -> 190.34 us (3.2% less time), and full row-mark API means
+235.89 -> 225.44 us (4.4% less time). These are isolated marking
+measurements, **not** a claim of the same gain in mining throughput.
 
 A third variable, `FUSED_GPU`, runs the whole CRT window pipeline on the GPU:
 residue computation, bitmap marking, survivor extraction/packing and the
@@ -1380,6 +1405,47 @@ gap that starts late in the designed region can no longer close (measured:
 1 of 5 m>=16 events survived at shift1017), so 18 spacings of room is the
 documented compromise.
 
+- **Hunt yield is a steep function of the odd-offset survivor count.**  The
+  walk only ever tests ODD offsets (an even offset added to an even base is an
+  even number), so the quantity that matters is the number of odd offsets the
+  cover leaves uncovered over the *whole scanned span*, not the file's
+  `n_candidates` (which some files compute over the designed region only).
+  Measured 2026-12-01 at shift450/p67, merit 16, 204800 windows per cover, two
+  independent k-ranges each (`test_gap_hunt` clean):
+
+  | cover | odd survivors [1,23489] | gaps found | gaps per 100k windows |
+  |---|---|---|---|
+  | `shift450_p67_covermax_m30` | 1932 | 25 | 12.2 |
+  | `shift450_p67_strong_m31` | 1970 (+2.0 %) | 22 | 10.7 |
+  | new optimize-from-scratch run | 2176 (+12.6 %) | 2 | 1.0 |
+  | random residues, same primes | 2261 (+17.0 %) | 3 | 1.5 |
+
+  A 2 % difference in survivor count is mild (12 %), but 13 % costs an order of
+  magnitude - so the incumbent cover's count is close to a cliff and any
+  replacement must be measured, not argued from its optimizer score.
+- **`cover_max`'s objective is NOT the walker's pattern.**  It marks
+  `t ≡ -(file o) (mod p)` while `crt_runtime` marks `t ≡ (file o + adj) (mod p)`
+  with `adj` the parity of the CRT solution, so the file it writes delivers the
+  optimized cover shifted by up to one class.  Because only odd offsets are
+  tested, that is a parity change, not a translation: the same p67/shift450
+  residues measure **1102 odd survivors with `adj=1` and 1368 with `adj=0`** on
+  `[1,14681]`.  Two attempts to optimize directly for the hunt (an odd-only
+  objective, and optimizing over the whole scanned span) both produced covers
+  that scored better in the tool and measured **2 gaps vs 25** in the walk, so
+  the tool change was reverted rather than shipped.  Anyone touching
+  `cover_max` should first make its marking convention match `crt_runtime`
+  (compute `adj`, mark `o+adj`) and then re-measure - a cover is only as good
+  as the pattern it actually delivers.
+- **A mining-certified cover is not automatically a hunt cover.**  The
+  certificate optimises survivors per covered adder, but a hunt also needs the
+  designed region to be long enough to close the gap it is hunting.  Measured
+  at shift720 (16384 windows, m16, dev 3070): the coverage-certified
+  `shift720_p98_covermax_m23.txt` (gap_target 15560 = 1.15x the m16 gap) finds
+  **0.34 gaps/s**, while `shift720_p98_covermax_m30.txt` (gap_target 20296,
+  identical residues to `lex_m30`) finds **2.08** - 6x more; at m20 over 131072
+  windows the same file measures 0.112 gaps/s (best merit 21.16) against 0.046
+  (m40) and 0.044 (m45).  Rule of thumb: hunt with a cover whose design merit
+  exceeds the report threshold by a comfortable margin (~30 works at m16-m20).
 - `GAP_HUNT_GEOM=legacy` restores the pre-2026-12-01 geometry exactly
   (`interval = back_limit + 2*gap_target + 24*logbase`) - use it for work that
   needs the old sampling geometry, e.g. comparing gap distributions with data
@@ -1759,7 +1825,7 @@ diagnostics that localized it).
 make clean && make test      # all suites
 ./bin/test_sieve_core        # scalar vs AVX2 sieve equivalence
 ./bin/test_gpu_fermat        # GPU kernel vs GMP ground truth + device-pointer path (WITH_CUDA build)
-./bin/test_gpu_sieve         # fused extract+pack kernel parity vs CPU sieve (WITH_CUDA build)
+./bin/test_gpu_sieve         # first-hit overflow regression + extract/pack parity vs CPU/GMP (WITH_CUDA build)
 ./bin/test_gpu_resolve       # hidden-candidate GPU/CPU parity and fallback (WITH_CUDA build)
 make WITH_CUDA=1 WITH_CGBN_FERMAT=1 test-gap-hunt-width  # parity, width crossings and checkpoint failures; GPU_BITS=2048
 ./bin/test_halfclass         # HALF_CLASS two-pass pipeline parity vs full-class pipeline

@@ -1224,11 +1224,43 @@ static int run_gpu_sieve_parity_test(void) {
 }
 #endif /* WITH_CUDA */
 
+#ifdef WITH_CUDA
+static int run_wide_prime_mark_test(void) {
+    const uint64_t p = (1ULL << 61) - 1ULL;
+    gpu_sieve_ctx *ctx = gpu_sieve_init(0, 1, 64);
+    if (!ctx) {
+        fprintf(stderr, "  FAIL: wide-prime sieve context\n");
+        return 0;
+    }
+    int pass = 1;
+    for (unsigned fo = 0; fo < 2 && pass; ++fo) {
+        for (unsigned distance = 0; distance < 128 && pass; ++distance) {
+            const uint64_t residue = distance ? p - distance : 0;
+            uint64_t expected = 0;
+            for (unsigned slot = 0; slot < 64; ++slot)
+                if ((residue + fo + 2ULL * slot) % p == 0)
+                    expected |= 1ULL << slot;
+            uint64_t bitmap = 0;
+            if (!gpu_sieve_mark_high_primes(ctx, 64, fo, 0, &p, &residue,
+                                            1, &bitmap, 1) ||
+                bitmap != expected) {
+                fprintf(stderr, "  FAIL: wide-prime first hit fo=%u distance=%u bitmap=%llx\n",
+                        fo, distance, (unsigned long long)bitmap);
+                pass = 0;
+            }
+        }
+    }
+    gpu_sieve_destroy(ctx);
+    if (pass) printf("  OK  61-bit prime: 256 residue/parity cases, including empty bitmaps\n");
+    return pass;
+}
+#endif
+
 int main(void) {
 #ifndef WITH_CUDA
     printf("[TEST] GPU sieve extract+pack parity: SKIP (built without WITH_CUDA)\n");
     return 0;
 #else
-    return run_gpu_sieve_parity_test() ? 0 : 1;
+    return run_wide_prime_mark_test() && run_gpu_sieve_parity_test() ? 0 : 1;
 #endif
 }

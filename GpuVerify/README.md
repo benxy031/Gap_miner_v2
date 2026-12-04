@@ -156,6 +156,16 @@ confirmation materially affect its actual throughput.
 * **Large-number GPU throughput remains poor** (one thread per candidate,
   local memory). Cooperative multi-thread arithmetic and batching across
   rows are possible future improvements; their benefit is not yet measured.
+  If you need bulk throughput rather than this tool's verdict semantics, the
+  gapminer CGBN kernel is 1,600-25,000x faster at the same widths (measured
+  2026-12-01, RTX 3070, base-2 MR tests/s): 2048-bit 107,031, 2560-bit 56,529,
+  3072-bit 35,457, 4096-bit 15,621, 6144-bit 3,898, 8192-bit 1,849.  It is
+  built with `make WITH_CUDA=1 WITH_CGBN_FERMAT=1 GPU_BITS=8192` and exercised
+  by `bin/bench_fermat <AL> 4096 10`; widths AL=40/48/64/96/128 were added on
+  2026-12-01 and are validated against GMP at 0 mismatches.  Use this tool
+  (GpuVerify) for the parse, the VALID/INVALID/UNVERIFIED bookkeeping and the
+  interval sieve, and the CGBN kernel as the arithmetic back end when a sweep
+  is size-dominated.
 * Rows > 9,864 digits (16,110 of them) are CPU BPSW only; by default their
   requested intervals are reported as skipped, not valid. Explicit `--cpu`
   interval scans can be extremely slow. `--cpu-max-digits` guards the tail

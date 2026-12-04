@@ -449,13 +449,9 @@ __device__ static __forceinline__ uint64_t gpu_sieve_window_residue(
 }
 
 /* Reciprocal-based modulo/division (inv = floor(2^64 / p), the table the
-   sieve already keeps as inv_p).  The mark kernels used to compute
-   `(((p - remainder) % p) * inverse_two) % p` with raw 64-bit modulo, which
-   nvcc lowers to a full software division (~dozens of instructions) per work
-   item; with ~150k-600k work items per window that per-item cost was a
-   measurable share of the mark.  Both helpers here are exact:
+   sieve already keeps as inv_p).  Both helpers here are exact:
    q = mulhi(x, inv) is at most one below floor(x/p), so a single correction
-   suffices, and x * inv2 never overflows because x < p <= 2^32. */
+   suffices. */
 __device__ static __forceinline__ uint64_t gpu_sieve_fast_mod(uint64_t x,
                                                               uint64_t p,
                                                               uint64_t inv)
@@ -477,6 +473,16 @@ __device__ static __forceinline__ uint64_t gpu_sieve_ceil_div(uint64_t x,
     return q + (r != 0 ? 1ULL : 0ULL);
 }
 
+/* Solve remainder + 2*slot == 0 mod odd p, with remainder < p.
+   Halving the reduced negative residue avoids division and the overflowing
+   product x*((p+1)/2).  Split the addition so it is safe even for wide p. */
+__device__ static __forceinline__ uint64_t gpu_sieve_first_slot(
+        uint64_t remainder, uint64_t p)
+{
+    const uint64_t x = remainder ? p - remainder : 0;
+    return (x >> 1) + ((x & 1U) ? (p >> 1) + 1U : 0U);
+}
+
 /* The mark start index for one prime and one window: the smallest odd-slot
    index q with base + first_odd_offset + 2q == 0 (mod p), i.e. exactly what
    the dense/batch kernels compute inline as
@@ -485,19 +491,17 @@ __device__ static __forceinline__ uint64_t gpu_sieve_mark_index(
         uint64_t base_mod, const uint64_t *step_mod_p, const uint64_t *inv_p,
         uint64_t idx, uint64_t p, uint64_t m_steps, uint64_t first_odd_offset)
 {
-    uint64_t inv = inv_p[idx];
     uint64_t remainder = gpu_sieve_window_residue(base_mod, step_mod_p,
                                                   inv_p, idx, p, m_steps);
     remainder += first_odd_offset % p;
     if (remainder >= p) remainder -= p;
-    uint64_t x = (remainder == 0) ? 0 : p - remainder;
-    return gpu_sieve_fast_mod(x * ((p + 1U) >> 1), p, inv);
+    return gpu_sieve_first_slot(remainder, p);
 }
 
 __device__ static __forceinline__ uint64_t gpu_sieve_mark_index2(
         uint64_t base_mod, const uint64_t *step_mod_p, const uint64_t *inv_p,
         uint64_t idx, uint64_t p, uint64_t m_steps, uint64_t first_odd_offset,
-        uint64_t base_offset_mod, uint64_t inv)
+        uint64_t base_offset_mod)
 {
     uint64_t remainder = gpu_sieve_window_residue(base_mod, step_mod_p,
                                                   inv_p, idx, p, m_steps);
@@ -505,8 +509,7 @@ __device__ static __forceinline__ uint64_t gpu_sieve_mark_index2(
     if (remainder >= p) remainder -= p;
     remainder += first_odd_offset % p;
     if (remainder >= p) remainder -= p;
-    uint64_t x = (remainder == 0) ? 0 : p - remainder;
-    return gpu_sieve_fast_mod(x * ((p + 1U) >> 1), p, inv);
+    return gpu_sieve_first_slot(remainder, p);
 }
 
 __global__ static void gpu_sieve_mark_kernel_batch(uint64_t *bitmap,
@@ -543,8 +546,7 @@ __global__ static void gpu_sieve_mark_kernel_batch(uint64_t *bitmap,
     remainder += first_odd_offset % p;
     if (remainder >= p) remainder -= p;
 
-    uint64_t inverse_two = (p + 1U) >> 1;
-    uint64_t pos = (((p - remainder) % p) * inverse_two) % p;
+    uint64_t pos = gpu_sieve_first_slot(remainder, p);
 
     gpu_sieve_mark_progression(window_bitmap, odd_interval_size, p, pos);
 }
@@ -1268,7 +1270,7 @@ __global__ static void gpu_sieve_rows_mark_prep_kernel(
 
     uint64_t rem0 = base + first_odd_offset;
     if (rem0 >= p) rem0 -= p;
-    uint64_t pos0 = (((p - rem0) % p) * inv2) % p;
+    uint64_t pos0 = gpu_sieve_first_slot(rem0, p);
 
     uint64_t pair, first_dec;
     if (!step_odd) {
@@ -1384,7 +1386,7 @@ __global__ static void gpu_sieve_rows_mark_kernel(
 
     uint64_t rem0 = base + first_odd_offset;
     if (rem0 >= p) rem0 -= p;
-    uint64_t pos0 = (((p - rem0) % p) * inv2) % p;
+    uint64_t pos0 = gpu_sieve_first_slot(rem0, p);
 
     if (!step_odd) {
         /* P even: one odd grid for all rows; per-row decrement constant:
@@ -1490,8 +1492,7 @@ __global__ static void gpu_sieve_mark_dense_split_kernel(
         base_mod_p[i], step_mod_p, inv_p, i, p, m_steps);
     remainder += first_odd_offset;
     if (remainder >= p) remainder -= p;
-    uint64_t inverse_two = (p + 1U) >> 1;
-    uint64_t rem = (((p - remainder) % p) * inverse_two) % p;
+    uint64_t rem = gpu_sieve_first_slot(remainder, p);
 
     uint64_t first;
     if (begin <= rem) {
@@ -1558,8 +1559,7 @@ __global__ static void gpu_sieve_residues_mark_pair_kernel(
     uint64_t remainder = r + (first_odd_offset % p);
     if (remainder >= p) remainder -= p;
 
-    uint64_t inverse_two = (p + 1U) >> 1;
-    uint64_t pos = (((p - remainder) % p) * inverse_two) % p;
+    uint64_t pos = gpu_sieve_first_slot(remainder, p);
 
     gpu_sieve_mark_progression(window_bitmap, odd_interval_size, p, pos);
 }
@@ -1604,8 +1604,7 @@ __global__ static void gpu_sieve_pair_mark_prep_kernel(
     uint64_t first_odd_offset = (base32[0] & 1U) ? 0U : 1U;
     uint64_t remainder = r + (first_odd_offset % p);
     if (remainder >= p) remainder -= p;
-    uint64_t inverse_two = (p + 1U) >> 1;
-    uint64_t pos = (((p - remainder) % p) * inverse_two) % p;
+    uint64_t pos = gpu_sieve_first_slot(remainder, p);
 
     if (window_idx == 0) out_pos_w0[i] = pos;
     else out_pos_w1[i] = pos;
@@ -1936,10 +1935,9 @@ __global__ static void gpu_sieve_pair_fold_suffix_kernel(
     uint64_t inv = inv_p[i];
     uint64_t bo = base_offset ? gpu_sieve_fast_mod(base_offset, p, inv) : 0;
     uint64_t pos0 = gpu_sieve_mark_index2(base_mod_p[i], step_mod_p, inv_p, i,
-                                          p, m0, first_odd_offset0, bo, inv);
+                                          p, m0, first_odd_offset0, bo);
     uint64_t pos1 = gpu_sieve_mark_index2(base_mod_p[i], step_mod_p, inv_p, i,
-                                          p, m0 + 1ULL, first_odd_offset1, bo,
-                                          inv);
+                                          p, m0 + 1ULL, first_odd_offset1, bo);
     gpu_sieve_mark_progression(bitmap0, odd_interval_size0, p, pos0);
     gpu_sieve_mark_progression(bitmap1, odd_interval_size1, p, pos1);
 }

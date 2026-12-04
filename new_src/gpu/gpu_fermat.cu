@@ -1325,6 +1325,26 @@ static __host__ __forceinline__ int cgbn_supports_al(int al)
     #if NL >= 32
     case 32:
     #endif
+    /* Wide widths added 2026-12-01 for the prime-gap-list audit (interior
+       scans at 1,000+ digits need 3,300+ bits).  Fixed TPI=8 in the dispatch
+       below: for AL >= 32 CGBN's per-width defaults are un-A/B'd anyway, and
+       restricting the new widths to one TPI keeps nvcc's compile time and
+       register pressure bounded. */
+    #if NL >= 40
+    case 40:   /* 2560-bit (771 digits) */
+    #endif
+    #if NL >= 48
+    case 48:   /* 3072-bit (925 digits) */
+    #endif
+    #if NL >= 64
+    case 64:   /* 4096-bit (1233 digits) */
+    #endif
+    #if NL >= 96
+    case 96:   /* 6144-bit (1850 digits) */
+    #endif
+    #if NL >= 128
+    case 128:  /* 8192-bit (2466 digits) */
+    #endif
     /* AL=24 (1536-bit) and AL=28 (1792-bit) are DELIBERATELY absent: the CGBN
        kernel is wrong at exactly those two widths.  Measured 2026-10-25 with
        tests/test_gpu_fermat: the H2D path (which uses cgbn_fermat_kernel_soa_t)
@@ -1544,6 +1564,24 @@ static cudaError_t launch_fermat(int al, cudaStream_t stream,
                that capability list must stay consistent. */
             #if NL >= 32
             CGBN_DISP_WIDE(32, 8)                    /* 2048-bit */
+            #endif
+            /* 2560/3072/4096-bit (2026-12-01, prime-gap-list audit): fixed
+               TPI=8 rather than CGBN_DISP_WIDE, so only one instantiation
+               per width is compiled.  GPU_FERMAT_TPI does not apply here. */
+            #if NL >= 40
+            case 40: CGBN_LAUNCH(40, 8); break;      /* 2560-bit */
+            #endif
+            #if NL >= 48
+            case 48: CGBN_LAUNCH(48, 8); break;      /* 3072-bit */
+            #endif
+            #if NL >= 64
+            case 64: CGBN_LAUNCH(64, 8); break;      /* 4096-bit */
+            #endif
+            #if NL >= 96
+            case 96:  CGBN_LAUNCH(96, 8); break;     /* 6144-bit */
+            #endif
+            #if NL >= 128
+            case 128: CGBN_LAUNCH(128, 8); break;    /* 8192-bit */
             #endif
             /* All other AL: scalar fermat_kernel_t */
             default: break;

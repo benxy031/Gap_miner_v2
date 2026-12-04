@@ -97,11 +97,11 @@ static int test_shift_aware_windows(void) {
 
 /* Test farm creation and worker spawning */
 static int test_miner_farm_creation(void) {
-    printf("[TEST] Miner farm creation with 2 workers...\n");
+    printf("[TEST] Miner farm creation with 9 workers...\n");
     
     struct miner_farm_config config;
     memset(&config, 0, sizeof(config));
-    config.num_gpus = 2;
+    config.num_gpus = 9;
     config.merit_threshold = 100.0;
     config.sieve_prime_limit = 100;
     
@@ -114,7 +114,7 @@ static int test_miner_farm_creation(void) {
     if (miner_farm_set_merit_threshold(farm, 77.5) != 0 ||
         farm->config.merit_threshold != 77.5 ||
         farm->workers[0].merit_threshold != 77.5 ||
-        farm->workers[1].merit_threshold != 77.5) {
+        farm->workers[8].merit_threshold != 77.5) {
         printf("  ✗ FAIL: Merit threshold update was not propagated\n");
         miner_farm_free(farm);
         return 0;
@@ -140,7 +140,7 @@ static int test_miner_farm_creation(void) {
     h256[31] = 1;
     miner_farm_update_work(farm, 1, 64, 0, h256, 0);
     
-    /* Start workers for 2 seconds */
+    /* Start workers briefly. */
     int ret = miner_farm_start(farm);
     if (ret != 0) {
         printf("  ✗ FAIL: Worker start failed\n");
@@ -148,8 +148,14 @@ static int test_miner_farm_creation(void) {
         return 0;
     }
     
-    /* Let workers run briefly */
-    sleep(1);
+    /* Wait for the worker beyond the old eight-slot limit to do real work. */
+    for (int i = 0; i < 10; i++) {
+        struct worker_stats observed = {0};
+        worker_get_stats(8, &observed);
+        if (observed.nonces_processed > 0)
+            break;
+        sleep(1);
+    }
     
     /* Stop workers */
     miner_farm_stop(farm);
@@ -158,6 +164,14 @@ static int test_miner_farm_creation(void) {
     /* Get statistics */
     struct farm_stats stats;
     miner_farm_get_stats(farm, &stats);
+    struct worker_stats last_worker_stats = {0};
+    worker_get_stats(8, &last_worker_stats);
+    uint64_t worker_nonces = 0;
+    for (uint32_t i = 0; i < config.num_gpus; i++) {
+        struct worker_stats worker_stats = {0};
+        worker_get_stats(i, &worker_stats);
+        worker_nonces += worker_stats.nonces_processed;
+    }
     
     printf("  Farm stats:\n");
     printf("    Total nonces: %lu\n", stats.total_nonces);
@@ -167,13 +181,48 @@ static int test_miner_farm_creation(void) {
     
     miner_farm_free(farm);
     
-    if (stats.total_nonces > 0) {
-        printf("  ✓ PASS: Farm processed nonces\n");
+    if (last_worker_stats.nonces_processed > 0 &&
+        stats.total_nonces == worker_nonces) {
+        printf("  ✓ PASS: All 9 workers contribute to farm statistics\n");
         return 1;
     } else {
-        printf("  ✗ FAIL: Farm did not process any nonces\n");
+        printf("  ✗ FAIL: Worker 8 processed %lu nonces; farm=%lu, sum=%lu\n",
+               last_worker_stats.nonces_processed, stats.total_nonces,
+               worker_nonces);
         return 0;
     }
+}
+
+static int test_miner_farm_worker_limit(void) {
+    printf("[TEST] Miner farm rejects too many workers...\n");
+
+    struct worker_stats last_slot;
+    memset(&last_slot, 0xff, sizeof(last_slot));
+    worker_get_stats(WORKER_STATS_MAX - 1U, &last_slot);
+    if (last_slot.nonces_processed != 0) {
+        printf("  ✗ FAIL: Last valid worker statistics slot was not read\n");
+        return 0;
+    }
+
+    struct miner_farm_config config = {0};
+    config.num_gpus = WORKER_STATS_MAX;
+    struct miner_farm *farm = miner_farm_create(&config);
+    if (!farm) {
+        printf("  ✗ FAIL: Could not create a farm at the worker limit\n");
+        return 0;
+    }
+    miner_farm_free(farm);
+
+    config.num_gpus = WORKER_STATS_MAX + 1U;
+    farm = miner_farm_create(&config);
+    if (farm) {
+        printf("  ✗ FAIL: Created a farm beyond the worker statistics limit\n");
+        miner_farm_free(farm);
+        return 0;
+    }
+
+    printf("  ✓ PASS: Worker limit enforced\n");
+    return 1;
 }
 
 /* Test nonce exhaustion */
@@ -250,6 +299,9 @@ int main(void) {
     all_pass &= test_atomic_nonce_chunk_claim();
     printf("\n");
     
+    all_pass &= test_miner_farm_worker_limit();
+    printf("\n");
+
     all_pass &= test_miner_farm_creation();
     printf("\n");
     

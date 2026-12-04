@@ -596,6 +596,15 @@ real network. It is skipped unless explicitly enabled (default: off):
 GAPMINER_TEST_CRT_GPU_SUBMIT=1 python3 -m unittest -v tests/test_crt_live_submission.py
 ```
 
+The default-miner pool dry-run also independently checks recorded gaps with
+`gmpy2.next_prime`, reconstructs their starts from the header and nAdd, and
+confirms that no shares were submitted. To run just that test:
+
+```bash
+GAPMINER_TEST_CRT_GPU_SUBMIT=1 python3 -m unittest -v \
+  tests.test_crt_live_submission.LocalGPUIntegrationTests.test_default_pool_dry_run_does_not_submit
+```
+
 Mock acceptance verifies the miner's serialization and local handling, not
 acceptance by a real node or pool.
 
@@ -1721,6 +1730,10 @@ the p67 cover from 1108 to 1101 survivors (92.45% → 92.50%); both improved
 covers are deployed in `gap_hunt_fleet.conf`.
 
 ## CLI reference
+
+Worker statistics include all configured threads up to the 64-worker limit;
+the farm API rejects larger configurations. For example, `--threads 12`
+includes all 12 workers in the reported totals.
 
 | Option | Default | Description |
 |---|---|---|

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import signal
 import socketserver
 import struct
@@ -280,6 +281,10 @@ class LocalGPUIntegrationTests(unittest.TestCase):
         output = self.output.read_text()
         self.assertEqual(proc.returncode, 0, output[-10000:])
         self.assertIn("CGBN kernel active", output)
+        self.assertEqual(output.count("Fused GPU pipeline enabled"), 4,
+                         output[-10000:])
+        self.assertNotIn("falling back to CPU", output)
+        self.assertNotIn("full-scan fallback", output)
         if mode != "0":
             self.assertIn(f"CRT_ROW_SELECT={mode}: {'LIVE' if submit else 'dry-run'}", output)
         expected_merit = 12.0 if merit is None else merit
@@ -294,12 +299,39 @@ class LocalGPUIntegrationTests(unittest.TestCase):
                 self.assertIn(f"Active merit threshold: {merit:.2f} (CLI override)",
                               output)
                 self.assertNotIn("from template nDifficulty", output)
-        self.assertIn("bad_windows=0 bad_pairs=0", output)
+        comparisons = re.findall(
+            r"MINING_JUMP2 VERIFY: windows=(\d+) bad_windows=(\d+) bad_pairs=(\d+)",
+            output,
+        )
+        self.assertTrue(comparisons, output[-10000:])
+        for windows, bad_windows, bad_pairs in comparisons:
+            self.assertGreater(int(windows), 0)
+            self.assertEqual((int(bad_windows), int(bad_pairs)), (0, 0),
+                             output[-10000:])
+        self.assertNotIn("MINING_JUMP2 VERIFY: full-scan failed", output)
         self.assertTrue(server.errors.empty(), list(server.errors.queue))
         if not submit:
-            self.assertTrue(any(r.get("status") == "dry-run" for r in records(self.record)),
-                            output[-10000:])
+            entries = records(self.record)
+            self.assertTrue(entries, output[-10000:])
+            self.assertTrue(all(r.get("status") == "dry-run" for r in entries),
+                            entries)
             self.assertTrue(server.payloads.empty(), "dry-run sent a pool share")
+            if not node:
+                for entry in entries:
+                    nonce = int(entry["header_nonce"])
+                    shift = int(entry["shift"])
+                    nadd = int(entry["nAdd"])
+                    start = int(entry["start"])
+                    digest = sha256d(server.header + struct.pack("<I", nonce))
+                    with self.subTest(nonce=nonce, gap=entry["gap"]):
+                        self.assertEqual(shift, 720)
+                        self.assertTrue(digest[31] & 0x80)
+                        self.assertTrue(0 <= nadd < (1 << shift))
+                        self.assertEqual((int.from_bytes(digest, "little") << shift) +
+                                         nadd, start)
+                        self.assertTrue(gmpy2.is_prime(start, 25))
+                        self.assertEqual(int(gmpy2.next_prime(start)) - start,
+                                         int(entry["gap"]))
             return
 
         self.assertGreaterEqual(len(found), 2, output[-10000:])
@@ -340,6 +372,9 @@ class LocalGPUIntegrationTests(unittest.TestCase):
 
     def test_pool_dry_run_does_not_submit(self):
         self.run_miner(MockPool(), "select", node=False, submit=False)
+
+    def test_default_pool_dry_run_does_not_submit(self):
+        self.run_miner(MockPool(), "0", node=False, submit=False)
 
 
 if __name__ == "__main__":

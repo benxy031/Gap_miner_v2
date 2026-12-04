@@ -4606,7 +4606,7 @@ void worker_stop_requested(void) {
 }
 
 void worker_get_stats(uint32_t worker_id, struct worker_stats *stats) {
-    if (!stats || worker_id >= 8) return;
+    if (!stats || worker_id >= WORKER_STATS_MAX) return;
     stats->nonces_processed = atomic_load(&g_worker_stats[worker_id].nonces_processed);
     stats->candidates_generated = atomic_load(&g_worker_stats[worker_id].candidates_generated);
     stats->candidates_tested = atomic_load(&g_worker_stats[worker_id].candidates_tested);

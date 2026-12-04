@@ -15,6 +15,11 @@
 
 struct miner_farm *miner_farm_create(struct miner_farm_config *config) {
     if (!config) return NULL;
+    if (config->num_gpus > WORKER_STATS_MAX) {
+        fprintf(stderr, "[MinerFarm] Too many workers (%u; maximum %u)\n",
+                config->num_gpus, (unsigned)WORKER_STATS_MAX);
+        return NULL;
+    }
     
     struct miner_farm *farm = (struct miner_farm *)malloc(sizeof(struct miner_farm));
     if (!farm) return NULL;

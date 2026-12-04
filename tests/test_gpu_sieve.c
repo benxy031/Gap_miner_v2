@@ -274,6 +274,12 @@ static int run_one_row_batch(gpu_sieve_ctx *ctx, const mpz_t base,
                              const uint64_t *inv_p, const char *label) {
     uint64_t first_odd_offset = mpz_tstbit(base, 0) ? 0U : 1U;
     uint64_t odd_count = (interval_size - first_odd_offset + 1U) >> 1;
+    /* An odd stride flips the parity every row; with an odd interval the
+       rows then alternate between two odd sizes, and (like the hunt's row
+       fill) ONE mark covers the larger size; each row extracts its own. */
+    if (row_count > 1 && mpz_odd_p(step) &&
+        ((interval_size + 1U) >> 1) > odd_count)
+        odd_count = (interval_size + 1U) >> 1;
     uint64_t bitmap_words = (odd_count + 63U) >> 6;
 
     uint64_t base_limbs[32];
@@ -1078,6 +1084,86 @@ static int run_gpu_sieve_parity_test(void) {
                                    primes2, prime_count2, inv_p2,
                                    "euclid-rows step=255255 odd")) {
                 pass = 0;
+            }
+
+            /* Hunt row fill geometry (GAP_HUNT_ROWS): ODD interval 27579
+               with an odd ~442-bit stride, so the rows alternate between
+               13790 and 13789 odd slots under one 13790-slot mark, 64 rows
+               on the cached step (as gh_fill_rows_step runs it). */
+            for (int parity = 0; parity < 2 && pass; parity++) {
+                uint64_t hunt_step_limbs[64];
+                mpz_urandomb(step, rng, 442UL);
+                mpz_setbit(step, 441UL);
+                mpz_setbit(step, 0);
+                mpz_to_limbs(step, hunt_step_limbs, 12);
+                mpz_urandomb(base, rng, 700UL);
+                if (parity) mpz_setbit(base, 0); else mpz_clrbit(base, 0);
+                if (!gpu_sieve_set_residue_step(ctx, hunt_step_limbs, 12,
+                                                primes2, inv_p2,
+                                                prime_count2)) {
+                    fprintf(stderr, "  FAIL: set_residue_step (hunt rows)\n");
+                    pass = 0;
+                    break;
+                }
+                snprintf(label, sizeof(label),
+                         "hunt-rows parity=%s window=27579 rows=64",
+                         parity ? "odd" : "even");
+                if (!run_one_row_batch(ctx, base, step, 12, 27579U, 64,
+                                       primes2, prime_count2, inv_p2, label)) {
+                    pass = 0;
+                }
+            }
+
+            /* Range clipping inside a 2-bit extract item: an all-survivor
+               row (base 1, one prime far above every value, so nothing is
+               marked) must yield exactly hi - lo survivors for EVERY lo/hi
+               parity.  The parallel extractor used to clip relative to bit 0
+               of the item and dropped the last slot when hi was odd (the
+               hunt's fo=1 windows) or kept one below an odd lo. */
+            if (pass) {
+                const uint64_t big_p = 4294967291ULL;
+                const uint64_t big_inv = UINT64_MAX / big_p;
+                const uint64_t odd_w = 13790U;
+                uint64_t one_limbs[2] = {1U, 0U};
+                uint64_t one_step[2] = {2U, 0U};
+                uint64_t *offs =
+                    (uint64_t *)malloc(odd_w * sizeof(uint64_t));
+                if (!offs ||
+                    !gpu_sieve_mark_rows_from_base(ctx, odd_w, 0, one_limbs,
+                                                   one_step, 1, 1, &big_p,
+                                                   &big_inv, 1)) {
+                    fprintf(stderr, "  FAIL: clip test setup\n");
+                    pass = 0;
+                }
+                static const uint64_t los[] = {0, 1, 2, 3, 63, 64, 65, 6001};
+                static const uint64_t his[] = {13789, 13790, 13788, 13787,
+                                               13761, 13760, 13759, 6003};
+                for (size_t li = 0; pass && li < 8; li++) {
+                    for (size_t hj = 0; pass && hj < 8; hj++) {
+                        uint64_t lo = los[li], hi = his[hj];
+                        if (lo >= hi) continue;
+                        unsigned int cnt = 0;
+                        uint64_t *d_c = NULL;
+                        if (!gpu_sieve_extract_pack_device_range_bitmap(
+                                ctx, gpu_sieve_row_bitmap(ctx, 0), odd_w, 0,
+                                lo, hi, 0, one_limbs, 1, &d_c, offs, &cnt, 0,
+                                UINT64_MAX, 0, 0) ||
+                            cnt != hi - lo || offs[0] != 2U * lo ||
+                            offs[cnt - 1] != 2U * (hi - 1U)) {
+                            fprintf(stderr,
+                                    "  FAIL: extract clip lo=%llu hi=%llu: "
+                                    "count %u (want %llu)\n",
+                                    (unsigned long long)lo,
+                                    (unsigned long long)hi, cnt,
+                                    (unsigned long long)(hi - lo));
+                            pass = 0;
+                        }
+                    }
+                }
+                free(offs);
+                if (pass)
+                    printf("  OK  extract range clip: 64 lo/hi pairs incl. "
+                           "odd bounds inside a 2-bit item\n");
             }
 
             /* Split (chunked) dense marking: GPU_MARK_SPLIT=1 replaces the

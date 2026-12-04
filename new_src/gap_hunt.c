@@ -368,6 +368,10 @@ struct gh_ctx {
        one-sync-per-window round trip this mode removes. */
     int defer_counts;
     uint32_t stride;
+    /* Row-walk fill (GAP_HUNT_ROWS): R consecutive windows marked in one
+       gpu_sieve_mark_rows_from_base call (bitmaps in the row arena). */
+    uint32_t rows;
+    uint64_t *rows_limbs;       /* rows * GAP_HUNT_MAX_LIMBS */
 };
 
 static void gh_batch_init(struct gh_batch *b) {
@@ -443,6 +447,7 @@ struct gh_fill_win {
     int      used_mode;         /* residue mode the phase selected       */
     uint64_t used_m;
     uint64_t ht0;               /* host-timing base for the extract      */
+    const uint64_t *bitmap;     /* row-arena bitmap (NULL = ping-pong buf) */
 };
 
 static int gh_fill_mark_phase(struct gh_batch *b, uint32_t i, uint64_t k,
@@ -532,6 +537,7 @@ static int gh_fill_mark_phase(struct gh_batch *b, uint32_t i, uint64_t k,
         lo_tail_odd = odd_size;   /* full-class: one whole-range pass */
     w->lo_tail_odd = lo_tail_odd;
     w->ht0 = ht0;
+    w->bitmap = NULL;
     return 1;
 }
 
@@ -626,11 +632,17 @@ static int gh_fill_extract(struct gh_batch *b, int slot, struct gh_ctx *g,
                     (unsigned long long)g->cap);
             return 0;
         }
-        if (!gpu_sieve_extract_pack_device_defer(
-                g->sieve, w->odd_size, w->first_odd_offset, 0,
-                w->lo_tail_odd, w->buf, slot, w->limbs, g->fermat_limbs,
-                b->win_off[w->i], (uint32_t)base, (int)w->i, w->base_mod60,
-                w->class_mask, g->region_start)) {
+        if (!(w->bitmap
+              ? gpu_sieve_extract_pack_device_defer_bitmap(
+                    g->sieve, w->bitmap, w->odd_size, w->first_odd_offset, 0,
+                    w->lo_tail_odd, slot, w->limbs, g->fermat_limbs,
+                    b->win_off[w->i], (uint32_t)base, (int)w->i,
+                    w->base_mod60, w->class_mask, g->region_start)
+              : gpu_sieve_extract_pack_device_defer(
+                    g->sieve, w->odd_size, w->first_odd_offset, 0,
+                    w->lo_tail_odd, w->buf, slot, w->limbs, g->fermat_limbs,
+                    b->win_off[w->i], (uint32_t)base, (int)w->i,
+                    w->base_mod60, w->class_mask, g->region_start))) {
             fprintf(stderr, "[GAP_HUNT] fill fail: deferred extract "
                     "(k=%llu i=%u)\n", (unsigned long long)w->k, w->i);
             return 0;
@@ -645,11 +657,17 @@ static int gh_fill_extract(struct gh_batch *b, int slot, struct gh_ctx *g,
         }
         return 1;
     }
-    if (!gpu_sieve_extract_pack_device_range_ex(
-            g->sieve, w->odd_size, w->first_odd_offset, 0, w->lo_tail_odd,
-            w->buf, slot, w->limbs, g->fermat_limbs, &d_cands,
-            b->win_off[w->i], &nc, w->base_mod60, w->class_mask,
-            g->region_start, (*cum_io))) {
+    if (!(w->bitmap
+          ? gpu_sieve_extract_pack_device_range_bitmap(
+                g->sieve, w->bitmap, w->odd_size, w->first_odd_offset, 0,
+                w->lo_tail_odd, slot, w->limbs, g->fermat_limbs, &d_cands,
+                b->win_off[w->i], &nc, w->base_mod60, w->class_mask,
+                g->region_start, (*cum_io))
+          : gpu_sieve_extract_pack_device_range_ex(
+                g->sieve, w->odd_size, w->first_odd_offset, 0,
+                w->lo_tail_odd, w->buf, slot, w->limbs, g->fermat_limbs,
+                &d_cands, b->win_off[w->i], &nc, w->base_mod60,
+                w->class_mask, g->region_start, (*cum_io)))) {
         fprintf(stderr, "[GAP_HUNT] fill fail: extract "
                 "(k=%llu i=%u lo_tail_odd=%llu)\n",
                 (unsigned long long)w->k, w->i,
@@ -676,11 +694,17 @@ static int gh_fill_extract(struct gh_batch *b, int slot, struct gh_ctx *g,
 
     if (g->quarter && w->lo_tail_odd < w->odd_size) {
         unsigned int nc2 = 0;
-        if (!gpu_sieve_extract_pack_device_range_ex(
-                g->sieve, w->odd_size, w->first_odd_offset, w->lo_tail_odd,
-                w->odd_size, w->buf, slot, w->limbs, g->fermat_limbs,
-                &d_cands, b->win_off[w->i] + nc, &nc2,
-                w->base_mod60, UINT64_MAX, 0, (*cum_io)))
+        if (!(w->bitmap
+              ? gpu_sieve_extract_pack_device_range_bitmap(
+                    g->sieve, w->bitmap, w->odd_size, w->first_odd_offset,
+                    w->lo_tail_odd, w->odd_size, slot, w->limbs,
+                    g->fermat_limbs, &d_cands, b->win_off[w->i] + nc, &nc2,
+                    w->base_mod60, UINT64_MAX, 0, (*cum_io))
+              : gpu_sieve_extract_pack_device_range_ex(
+                    g->sieve, w->odd_size, w->first_odd_offset,
+                    w->lo_tail_odd, w->odd_size, w->buf, slot, w->limbs,
+                    g->fermat_limbs, &d_cands, b->win_off[w->i] + nc, &nc2,
+                    w->base_mod60, UINT64_MAX, 0, (*cum_io))))
             return 0;
         if ((uint64_t)(nc + nc2) > g->capacity)
             return 0;
@@ -785,11 +809,80 @@ static int gh_fill_pair_step(struct gh_batch *b, int slot, uint32_t i,
     return gh_fill_extract(b, slot, g, &wb, cum_io);
 }
 
+/* Row-walk fill (GAP_HUNT_ROWS=R): n <= R consecutive windows k..k+n-1 are
+   marked by ONE gpu_sieve_mark_rows_from_base call -- one base reduction for
+   the block, the cached P mod p as the row step, and the sparse primes walk
+   their Euclid lattice across the rows instead of being re-placed per window
+   (docs/CUDA_SPEEDUP_REVIEW_2026-09-27.md item #4).  Row j is bit-identical
+   to the folded mw mark of window k+j (checked 2026-12-04 at hunt geometry;
+   tests/test_gpu_sieve.c "hunt-rows" checks every row against the CPU
+   reference).  With P odd and an odd interval the rows alternate between two
+   odd sizes: ONE mark covers the larger one and each row extracts its own.
+   Every row is then extracted from its arena bitmap.  The arena is reused by
+   the next block, which is safe because the marks and extracts all run in
+   order on the sieve stream.  The row residue kernel overwrites the anchored
+   mode-2 cache, so res_valid is dropped and any non-row mark re-anchors. */
+#define GAP_HUNT_ROWS_MAX 256
+static int gh_fill_rows_step(struct gh_batch *b, int slot, uint32_t i,
+                             uint64_t k, struct gh_ctx *g, uint32_t *cum_io,
+                             uint32_t n) {
+    struct gh_fill_win w[GAP_HUNT_ROWS_MAX];
+    if (n == 0 || n > g->rows || n > GAP_HUNT_ROWS_MAX)
+        return 0;
+    uint64_t odd_max = 0;
+    const uint64_t fo_flip = g->p_limbs[0] & 1ULL;
+    for (uint32_t j = 0; j < n; j++) {
+        if (!gh_fill_mark_phase(b, i + j, k + j, g, &w[j],
+                                g->rows_limbs +
+                                    (size_t)j * GAP_HUNT_MAX_LIMBS))
+            return 0;
+        uint64_t want = w[0].first_odd_offset ^ (fo_flip & (uint64_t)j);
+        if (w[j].first_odd_offset != want) {
+            fprintf(stderr, "[GAP_HUNT] rows fill: parity mismatch "
+                    "(k=%llu row %u) - failing closed\n",
+                    (unsigned long long)(k + j), j);
+            return 0;
+        }
+        if (w[j].odd_size > odd_max)
+            odd_max = w[j].odd_size;
+    }
+    g->res_valid = 0;
+    if (!gpu_sieve_mark_rows_from_base(g->sieve, odd_max,
+                                       w[0].first_odd_offset, w[0].limbs,
+                                       g->p_limbs, g->gpu_limbs, n,
+                                       g->primes, g->inv_p,
+                                       g->prime_count)) {
+        fprintf(stderr, "[GAP_HUNT] fill fail: rows mark (k=%llu i=%u "
+                "n=%u)\n", (unsigned long long)k, i, n);
+        return 0;
+    }
+    uint64_t now = 0;
+    if (g_host_timing) {
+        now = gh_now_us();
+        g_ht_mark += now - w[0].ht0;
+    }
+    for (uint32_t j = 0; j < n; j++) {
+        w[j].bitmap = gpu_sieve_row_bitmap(g->sieve, j);
+        if (!w[j].bitmap)
+            return 0;
+        if (g_host_timing) {
+            w[j].ht0 = now;
+        }
+        if (!gh_fill_extract(b, slot, g, &w[j], cum_io))
+            return 0;
+        if (g_host_timing)
+            now = w[j].ht0;
+    }
+    return 1;
+}
+
 /* Fill `q` windows (1, or 2 when the pair path applies) starting at index i,
    each window's k = k + (index - i).  A pair that cannot be marked falls back
    to the per-window path (nothing has been extracted yet). */
 static int gh_fill_step(struct gh_batch *b, int slot, uint32_t i, uint64_t k,
                         struct gh_ctx *g, uint32_t *cum_io, uint32_t q) {
+    if (g->rows)
+        return gh_fill_rows_step(b, slot, i, k, g, cum_io, q);
     if (q == 2) {
         if (gh_fill_pair_step(b, slot, i, k, g, cum_io))
             return 1;
@@ -805,6 +898,11 @@ static int gh_fill_step(struct gh_batch *b, int slot, uint32_t i, uint64_t k,
    both windows eligible to fold), else 1. */
 static uint32_t gh_fill_quantum(const struct gh_ctx *g, uint32_t i,
                                 uint64_t k) {
+    if (g->rows) {
+        uint32_t left = (uint32_t)g_batch - i;
+        (void)k;
+        return left < g->rows ? left : g->rows;
+    }
     if ((i & 1U) != 0 || i + 1 >= (uint32_t)g_batch)
         return 1;
     return gh_fill_pair_ok(g, k) ? 2U : 1U;
@@ -957,6 +1055,9 @@ static int gh_prefetch_step(struct gh_prefetch *pf, struct gh_ctx *g) {
     uint32_t left = qty;
     while (left > 0 && pf->next_i < (uint32_t)g_batch) {
         uint32_t q = gh_fill_quantum(g, pf->next_i, pf->k0 + pf->next_i);
+        /* A row block is split freely: clamp it to the round's quantum. */
+        if (g->rows && q > left)
+            q = left;
         /* Never split a pair across quanta; a quantum that is too small to
            hold one still gets it when nothing has been done yet (the quantum
            is a scheduling knob, not a correctness boundary). */
@@ -1740,6 +1841,18 @@ int gap_hunt_run(const struct gap_hunt_config *cfg) {
                             "GAP_HUNT_QUARTER=0\n");
             return 1;
         }
+        /* QUARTER resolves hidden classes only on the batch (full-scan) path;
+           the jump chains walk the visible-class candidates and report their
+           chain gaps directly, i.e. NOT true gaps (measured: shift450 K=51200
+           min-merit 14 with jump2 on emitted 19,846 "gaps", all failing
+           nextprime(start) == end).  Quarter therefore forces the batch walk. */
+        if (g_quarter && (g_jump2 || g_jump)) {
+            fprintf(stderr, "[GAP_HUNT] GAP_HUNT_QUARTER=1: jump chains do not "
+                            "resolve hidden classes -> GAP_HUNT_JUMP/JUMP2 "
+                            "disabled (batch walk)\n");
+            g_jump2 = 0;
+            g_jump = 0;
+        }
         const char *j2c = getenv("GAP_HUNT_JUMP2_CHUNK");
         if (j2c && j2c[0]) {
             int c = atoi(j2c);
@@ -2485,6 +2598,43 @@ int gap_hunt_run(const struct gap_hunt_config *cfg) {
         }
     }
 
+    /* Row-walk fill (GAP_HUNT_ROWS=R, default 64, 0 = old pair/mw fill): see
+       gh_fill_rows_step.  Needs the cached CRT step (p_limbs) and no residue
+       check (that verifies the anchored mode-2 cache, which rows bypass).
+       Measured 2026-12-04 on an RTX 3070, ABBA, emitted gap sets
+       byte-identical to ROWS=0 in every arm: shift450/p67 m16 K=1024
+       11.9k -> 13.1k win/s (+10%; the fill was the round's critical path),
+       shift720/p98 +2%, shift1017/p130 +1% (MR-bound);
+       re-measured after the extract clip fix: 12.23k -> 13.08k (+7%).
+       R is clamped to the prefetch quantum per round; forcing larger quanta
+       (GAP_HUNT_PREFETCH=96/256 with R=128/256) starved the MR and lost. */
+    {
+        const char *rv = getenv("GAP_HUNT_ROWS");
+        long rows = (rv && rv[0]) ? strtol(rv, NULL, 10) : 64;
+        if (rows > GAP_HUNT_ROWS_MAX)
+            rows = GAP_HUNT_ROWS_MAX;
+        if (rows > 0 && (!p_limbs || residue_check ||
+                         g.gpu_limbs > GAP_HUNT_MAX_LIMBS)) {
+            fprintf(stderr, "[GAP_HUNT] note: row-walk fill off (needs the "
+                            "cached CRT step and no residue check)\n");
+            rows = 0;
+        }
+        if (rows > 0) {
+            g.rows_limbs = (uint64_t *)calloc((size_t)rows *
+                                                  GAP_HUNT_MAX_LIMBS,
+                                              sizeof(uint64_t));
+            if (!g.rows_limbs) {
+                fprintf(stderr, "[GAP_HUNT] note: row-walk fill off "
+                                "(alloc failed)\n");
+                rows = 0;
+            } else {
+                g.rows = (uint32_t)rows;
+                fprintf(stderr, "[GAP_HUNT] row-walk fill ON (up to %u "
+                                "windows per rows mark)\n", g.rows);
+            }
+        }
+    }
+
     uint64_t next_k = k;
     uint64_t last_save = windows;
     struct gh_batch *fls[2] = { &A, &B };
@@ -2845,6 +2995,7 @@ int gap_hunt_run(const struct gap_hunt_config *cfg) {
         fclose(out);
     free(base_limbs);
     free(p_limbs);
+    free(g.rows_limbs);
     free(offsets);
     free(flags);
     gpu_sieve_destroy(gpu_sieve);

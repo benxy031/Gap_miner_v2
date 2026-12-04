@@ -335,6 +335,23 @@ int gpu_sieve_extract_pack_device_defer(gpu_sieve_ctx *ctx,
                                         uint32_t base_mod60,
                                         uint64_t class_mask60,
                                         uint64_t region_start);
+/* Same, but reads an explicit device bitmap (a row-arena row from
+   gpu_sieve_mark_rows_from_base) instead of a ping-pong bitmap. */
+int gpu_sieve_extract_pack_device_defer_bitmap(gpu_sieve_ctx *ctx,
+                                               const uint64_t *bitmap,
+                                               uint64_t odd_interval_size,
+                                               uint64_t first_odd_offset,
+                                               uint64_t lo_odd,
+                                               uint64_t hi_odd,
+                                               int cand_buf,
+                                               const uint64_t *base_limbs,
+                                               int active_limbs,
+                                               uint64_t *host_offsets,
+                                               uint32_t slot_base,
+                                               int defer_index,
+                                               uint32_t base_mod60,
+                                               uint64_t class_mask60,
+                                               uint64_t region_start);
 
 /* Pin a caller-owned host buffer for real async DMA (1 = pinned).  The gap-hunt
    fill copies survivor OFFSETS to host memory once per window and, in

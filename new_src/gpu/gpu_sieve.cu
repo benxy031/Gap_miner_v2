@@ -3135,15 +3135,17 @@ __device__ static uint64_t extract_item_survivors(
     uint64_t pos_base = (uint64_t)widx << 6;
     uint64_t s = (~bitmap[widx]) &
                  (((1ULL << EXTRACT_ITEM_BITS) - 1ULL) << bit);
+    /* s keeps the item's bits at their WORD positions [bit, bit+ITEM), so
+       both clip masks are absolute bit masks (cut, hi_bit < 64 here). */
     if (lo_odd > pos_base) {                 /* clip the low end of the range */
         uint64_t cut = lo_odd - pos_base;
         if (cut >= (uint64_t)bit + EXTRACT_ITEM_BITS) s = 0;
-        else if (cut > (uint64_t)bit) s &= ~((1ULL << (cut - bit)) - 1ULL);
+        else if (cut > (uint64_t)bit) s &= ~((1ULL << cut) - 1ULL);
     }
     uint64_t hi_bit = hi_odd - pos_base;      /* exclusive; always >= 1 here */
     if (hi_bit < (uint64_t)bit + EXTRACT_ITEM_BITS) {
         if (hi_bit <= (uint64_t)bit) s = 0;
-        else s &= (1ULL << (hi_bit - bit)) - 1ULL;
+        else s &= (1ULL << hi_bit) - 1ULL;
     }
     if (half_filter && s) {
         uint64_t keep = 0;
@@ -4101,6 +4103,33 @@ int gpu_sieve_extract_pack_device_defer(gpu_sieve_ctx *ctx,
     return gpu_sieve_extract_pack_impl(ctx, odd_interval_size, first_odd_offset,
                                        lo_odd, hi_odd,
                                        ctx->d_bitmap[bitmap_buf & 1], cand_buf,
+                                       base_limbs, active_limbs, NULL,
+                                       host_offsets, &dummy_count,
+                                       base_mod60, class_mask60, region_start,
+                                       slot_base, defer_index);
+}
+
+/* Deferred-count extract from an explicit device bitmap (a row of the row
+   arena written by gpu_sieve_mark_rows_from_base). */
+int gpu_sieve_extract_pack_device_defer_bitmap(gpu_sieve_ctx *ctx,
+                                               const uint64_t *bitmap,
+                                               uint64_t odd_interval_size,
+                                               uint64_t first_odd_offset,
+                                               uint64_t lo_odd,
+                                               uint64_t hi_odd,
+                                               int cand_buf,
+                                               const uint64_t *base_limbs,
+                                               int active_limbs,
+                                               uint64_t *host_offsets,
+                                               uint32_t slot_base,
+                                               int defer_index,
+                                               uint32_t base_mod60,
+                                               uint64_t class_mask60,
+                                               uint64_t region_start) {
+    unsigned int dummy_count = 0;
+    if (defer_index < 0 || !bitmap) return 0;
+    return gpu_sieve_extract_pack_impl(ctx, odd_interval_size, first_odd_offset,
+                                       lo_odd, hi_odd, bitmap, cand_buf,
                                        base_limbs, active_limbs, NULL,
                                        host_offsets, &dummy_count,
                                        base_mod60, class_mask60, region_start,

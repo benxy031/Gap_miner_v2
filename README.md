@@ -1029,6 +1029,36 @@ scripts/records_report.py --log old.log --share-target 15.772589 --top 10
 scripts/records_report.py --selftest   # verify the tool itself on a synthetic
                                      # log with a known distribution (sigma 1.2)
 
+# ── Regenerate the site's per-year blockchain charts ──────────────────
+# The Gapcoin site renders one difficulty chart and one speed chart per year as
+# Jekyll collection items with an inline csvdata of one sample per day.  The
+# upstream 2014-2021 items were scraped from a live node; this tool rebuilds the
+# same series from gapchain.sqlite3, so the charts can be kept current with no
+# node running.
+#
+# Sampling convention, which is what makes the new items comparable with the
+# old ones: the FIRST block at or after 00:00 UTC of each day, because a
+# block's stored difficulty is the difficulty in force when it was mined.
+# Checked against the upstream 2021 difficulty item over its 74 days: mean
+# difference -0.007 merit, median absolute difference 0.011.  The speed series
+# is the MEDIAN of primesps over the day's blocks instead of a single sample
+# (same quantity -- 0.998 of upstream -- with less per-block noise), and it is
+# drawn on a log axis because the value spans four decades.
+#
+# A day with no block produces no sample, not a carried-forward value: the
+# chain's real stops (2024-07-28 -> 08-03, 2025-12-25 -> 2026-01-04) have to
+# stay visible as holes instead of being smoothed away.
+scripts/chain_daily_series.py --from-year 2022 --to-year 2026 \
+        --upto 2026-12-06 --out ~/Git/benxy031.github.io
+                                     # writes _diffgraphs/ and _hashgraphs/
+scripts/chain_daily_series.py --year 2021 --out SITE \
+        --filename-suffix=-full --title-suffix=" (full year, from the chain table)"
+                                     # a second chart of a year that already
+                                     # has one, without overwriting it
+scripts/chain_daily_series.py --year 2026 --kind hash --out SITE --dry-run
+                                     # --dry-run lists what would be written;
+                                     # --kind diff|hash|both (default both)
+
 # ── Compare record logs ACROSS runs, by CRT shift ─────────────────────
 # records_report.py answers for ONE log.  This one reads a whole directory of
 # them and asks which cover shape produces the fattest merit tail, with error

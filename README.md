@@ -704,6 +704,22 @@ make bin/bench_mark WITH_CUDA=1      # GPU mark-kernel cost model (see docs/MARK
 ./bin/bench_mark --primes 2000000 --rows 8 --window 10175
 scripts/ab_shift_compare.sh          # accepted blocks / qualifying gaps per hour, two shifts
 scripts/ab_cover_primorial.sh <crt>  # covered-vs-primorial-vs-random cover yield in --gap-hunt
+scripts/rgm_exact.py                # exact factorisation of r_gm(n) = n*prod k^((-1)^k C(n,k))
+scripts/rgm_exact.py --max-n 500 -o forum/rgm_exact_n2_500.txt
+                                    # defaults: --max-n 500, --dps 400, output on stdout
+scripts/rgm_exact.py --check forum/rgm_exact_n2_500.txt
+                                    # verify a table row by row: definition vs closed-form
+                                    # exponents AND the high-precision log10
+scripts/watch_psp_sweep.py --db data/psp_A.sqlite3 --db data/psp_B.sqlite3
+                                    # periodic progress for psp_hunt sweeps: p_frac,
+                                    # confirmed, retained, max gap, q-tests, ETA
+                                    # defaults: --interval 600, --log data/psp_status.log;
+                                    # --once prints a single report and exits
+scripts/watch_psp_sweep.py --coverage --db data/psp_A.sqlite3 --db data/psp_W1.sqlite3
+                                    # union of the p ranges actually finished, and any
+                                    # hole between them; exit 1 if a hole remains. A
+                                    # split sweep is only complete when this says
+                                    # "no holes"
 
 # ── Arithmetic backend ceilings: would a different multiply carrier pay? ────
 make bin/cuda_int_throughput WITH_CUDA=1   # build (same pattern as bin/bench_mark)
@@ -1000,12 +1016,46 @@ scripts/records_report.py --source pool --plot
                                      #                 reported as TIE, never as a
                                      #                 record, and a measured
                                      #                 records-per-hour yield.
+scripts/records_report.py --figsize 10,11 --dpi 130 --plot web.png
+                                     # a narrower canvas with the same font
+                                     # size: for a fixed-width audience (a
+                                     # ~900 px web column) the default 15,16
+                                     # canvas scales its labels past
+                                     # legibility.  Defaults: 15,16 and 110.
 scripts/records_report.py --since 2026-09-19T12:00 --until 2026-09-19T18:00
                                      # a window; ALSO turns "nothing found"
                                      # into a 95% rate upper bound (3.0/span)
 scripts/records_report.py --log old.log --share-target 15.772589 --top 10
 scripts/records_report.py --selftest   # verify the tool itself on a synthetic
                                      # log with a known distribution (sigma 1.2)
+
+# ── Compare record logs ACROSS runs, by CRT shift ─────────────────────
+# records_report.py answers for ONE log.  This one reads a whole directory of
+# them and asks which cover shape produces the fattest merit tail, with error
+# bars: every file is normalised at its own logged template target m0 (the
+# censoring boundary), so runs at different network difficulty are comparable.
+# It prints per-run and per-shift tables (N, rate, sigma_eff, observed/HL at
+# m0+5 / +7 / +9) and writes a 4-panel PNG:
+#   A  the best run's conditional survival vs the HL 4-parameter law and its
+#      own exponential fit, with exact Poisson bars;
+#   B  observed/HL ratio per shift on an EXCESS axis (m - m0), so anchors
+#      do not skew the comparison;
+#   C  measured tail scale sigma_eff per shift against sigma_nat;
+#   D  the best run's best-so-far curve against the median maximum expected
+#      from k draws, at its own sigma and at HL's (was the record luck?).
+# The reference is hl_natural.py: c1,c2 exact to g=90090, c3 sampled power
+# law, c4 fitted -- the four parameters.  A ratio above 1 is descriptive, not
+# a controlled cover-gain measurement (the log has no eligible-work
+# denominator).
+scripts/fleet_runs_compare.py data/fleet_miner_logs \
+        --out data/fleet_reports/hl_4param_compare.png
+                                     # --min-n 300 (default) drops runs too
+                                     # short to fit a tail; --best NAME picks
+                                     # the panel-A/D run instead of the one
+                                     # with the highest single merit;
+                                     # --figsize W,H and --dpi (default
+                                     # 15.5,11 and 115) size the canvas --
+                                     # 10,8 /dpi 130 for a ~900 px column
 
 # ── Did our block actually reach the chain? (pool mode) ─────────────
 # A block is valid only for the TEMPLATE it was mined on, so the miner logs the

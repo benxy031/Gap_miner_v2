@@ -1105,7 +1105,14 @@ def make_plot(all_cands, groups, table, args, outpath):
               "(pip install matplotlib)", file=sys.stderr)
         return False
 
-    fig, axes = plt.subplots(4, 2, figsize=(15, 16))
+    # --figsize W,H shrinks the canvas for a fixed-width audience (a web page
+    # column is ~900 px); matplotlib keeps the FONT size, so a narrower canvas
+    # is the only way to make the labels legible once the image is scaled down.
+    try:
+        fw, fh = (float(v) for v in args.figsize.split(","))
+    except (AttributeError, ValueError):
+        fw, fh = 15.0, 16.0
+    fig, axes = plt.subplots(4, 2, figsize=(fw, fh))
     ax = axes.ravel()
     colors = {"node": "#1f77b4", "pool": "#d62728", "other": "#2ca02c"}
 
@@ -1136,9 +1143,9 @@ def make_plot(all_cands, groups, table, args, outpath):
                  for x in grid],
                 alpha=0.15, color=color)
     ax[0].set_title("cumulative candidates, normalized per file\n"
-                    "(straight = steady rate; dotted = mean rate, band = 95% Poisson)")
+                    "(straight = steady rate; dotted = mean, band = 95% Poisson)")
     ax[0].set_xlabel("hours since that file's first candidate")
-    ax[0].set_ylabel("share of that file's candidates")
+    ax[0].set_ylabel("share of candidates")
     ax[0].legend(fontsize=8)
     ax[0].grid(alpha=0.3)
 
@@ -1393,7 +1400,7 @@ def make_plot(all_cands, groups, table, args, outpath):
               file=sys.stderr)
         return False
     try:
-        fig.savefig(outpath, dpi=110)
+        fig.savefig(outpath, dpi=args.dpi)
     except (OSError, ValueError) as exc:
         print(f"!! cannot write the plot to {outpath}: {exc}", file=sys.stderr)
         return False
@@ -1441,6 +1448,12 @@ def main(argv=None):
                         "empty log becomes a 95%% upper bound instead of a "
                         "blank (also inferred when --since and --until are "
                         "both given)")
+    p.add_argument("--dpi", type=int, default=110,
+                   help="raster density of the plot (default 110)")
+    p.add_argument("--figsize", default="15,16",
+                   help="plot canvas in inches, W,H (default 15,16; use "
+                        "10,11 for a ~900 px web column, where the default "
+                        "would shrink the labels past legibility)")
     p.add_argument("--plot", nargs="?", const="records_report.png", default=None,
                    metavar="PATH", help="write a multi-panel PNG "
                                         "(default: records_report.png)")

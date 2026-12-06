@@ -1,0 +1,58 @@
+== gapminer_records.old11
+   span           2026-10-19T17:12:21Z .. 2026-10-28T13:02:37Z  (8.8d)
+   candidates     5463
+   rate           25.79/h  (95% CI 25.11..26.48, exact Poisson)
+   merit          min 23.1652  median 24.4363  max 34.5103
+   best gap       23758  merit 34.5103  at 2026-10-23T03:00:04Z  (shift 738, header_nonce 32473)
+   window scale   L=ln(start) mean 688.7   mean bits 994   (n=5463)
+   template target logged for 5409/5463 candidates (99.0%); merit range 23.1426..23.7395, median 23.5824
+   !! template target varied materially; tail fit is conditional on merit >= 23.7395 (highest logged target), not on the sample minimum
+   !! 54 candidate(s) lack template-target context; this fit cannot establish reporting completeness
+   natural tail   sigma_nat=0.993 at L=688.7 (HL, no cover; c1,c2 exact to g=90090 (community DB); c3 sampled power law g=10000..90090; c4 fitted)
+                  cross-check (local slopes, nearest table gaps): sigma_nat=0.993 (relative spread 0.0%; cross-check only)
+                  sigma_eff=1.219 -> model ratio x4.5 at merit 28, x44 at merit 40   [MODEL vs HL reference; conditional fit at m>=23.7395]
+                  vs HL COUNTED (conditional reference): m>=28: x2.27 (obs 147 vs nat 64.6); m>=40: too thin (obs 0, nat_exp 0.0)   [conditional on m>=23.7395]
+                  observed-vs-HL ratios are descriptive, not a controlled measurement of cover gain
+   outcome        queued=5463
+   ruled          accepted=5375  rejected=34  stale=54
+   !! 34 rejected (0.6%), 0 unresolved
+      A rejection with an unchanged target usually means stale work: the work source rotated its template and its notification was not adopted (see docs/POOL_STRATUM.md). Unresolved means the link dropped with the share in flight and is NOT a rejection.
+   tail scale     sigma(mean-excess above anchor)=1.219   sigma(quartiles)=1.219
+   tail table     m0=23.7395 (highest logged template target)  N(m>=m0)=4788
+                    m>=        observed  expected  ratio
+                       24.9585     1798    1761.4    1.02   [within noise: 2 sigma = 0.05]
+                       26.1774      626     648.0    0.97   [within noise: 2 sigma = 0.08]
+                       27.3964      240     238.4    1.01   [within noise: 2 sigma = 0.13]
+                       28.6153       89      87.7    1.01   [within noise: 2 sigma = 0.21]
+                       29.8343       26      32.3    0.81   [within noise: 2 sigma = 0.35]
+                    vs nature (HL, no cover, L=688.7):
+                    m>=        observed    nat_exp  obs/nat
+                       24.9585     1798    1396.4    1.29   [observed tail above HL reference]
+                       26.1774      626     408.0    1.53   [observed tail above HL reference]
+                       27.3964      240     119.3    2.01   [observed tail above HL reference]
+                       28.6153       89      34.9    2.55   [observed tail above HL reference]
+                       29.8343       26      10.2    2.56   [observed tail above HL reference]
+   deep scale     sigma_local=0.991 between m>=28.6153 (n=89) and m>=29.8343 (n=26)  vs global 1.219
+                  the drift is NOT resolvable with these counts (x1.26 is 0.8 sigma, 2 sigma = x1.72): keep the global sigma and collect more candidates before extrapolating
+   tail fit       consistent with a single exponential (no ratio beyond both 25% and 2 sigma)
+   goodness       KS D=0.009 (n=4788, conservative 95% bound 0.020) -> no deviation detected
+   templates      5375 distinct template(s) over 5409 submitted candidate(s)
+                    prevhash bd72ebc5c7ed3ed9.. (parents 2 candidate(s)) net merit 23.169 time 17:23:10Z
+                    prevhash f7849c2acfe158bf.. (parents 2 candidate(s)) net merit 23.209 time 18:24:23Z
+                    prevhash 8cff34a41c07508c.. (parents 2 candidate(s)) net merit 23.459 time 21:18:07Z
+                    prevhash eb01f014dcf79843.. (parents 2 candidate(s)) net merit 23.353 time 03:29:39Z
+                    prevhash ebd426b2443908e1.. (parents 2 candidate(s)) net merit 23.400 time 04:22:07Z
+   records        1 distinct gap length(s) above the table, from 1 candidate row(s); 35 row(s) inside the table's 4-decimal granularity = TIE, not a record
+                  measured yield 1/5463 = 0.02% of candidates, one every 211.84 h (95% CI 38.07..16205.30 h)
+   *** verify every row before claiming a record: 1 distinct gap length(s) ***
+      gap=19966 merit=28.9824 table=28.5814 delta=+0.4010 [strong] 2026-10-26T10:51:37Z
+        scripts/verify_gap_candidate.py 19966 28.9824 153505569032211175047287439138525070309101118104584477890866469982616139859119447096171924704251189159993949525540444659095103615195428468761014108971440627772568607333031679812683692916873157525084985316275008425847290233750062496676714017570294599720483274867962786966789716172197317559989830759411   # gapminer_records.old11
+   closest to a record (needed merit - found merit):
+      gap=  20386 merit=29.6064 needed=29.6064 delta=0.0000
+      gap=  19856 merit=28.8239 needed=28.8239 delta=0.0000
+      gap=  21340 merit=30.9737 needed=30.9737 delta=0.0000
+      gap=  21454 merit=31.1463 needed=31.1463 delta=0.0000
+      gap=  19892 merit=28.8748 needed=28.8748 delta=0.0000
+   VERDICT        finding work: 25.79 candidates/h (5463 in 8.8d)
+
+plot written: data/fleet_reports/web_best_run.png

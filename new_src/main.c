@@ -690,6 +690,19 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "[Main] Failed to load CRT covering file: %s\n", crt_file);
             return 1;
         }
+        /* Mining solves nAdd = (X - H) mod P, so P must fit in the block's
+           nAdd < 2^shift budget.  gen_crt --ctr-hunt-shift writes covers whose
+           primorial is larger than 2^shift; those are for --gap-hunt only. */
+        if (mpz_sizeinbase(crt_rt.primorial, 2) > (size_t)crt_rt.shift) {
+            fprintf(stderr, "[Main] CRT file %s is a GAP_HUNT-only cover: its "
+                            "primorial has %zu bits but shift is %u (mining "
+                            "needs primorial < 2^shift); use it with "
+                            "--gap-hunt\n",
+                    crt_file, mpz_sizeinbase(crt_rt.primorial, 2),
+                    crt_rt.shift);
+            crt_runtime_free(&crt_rt);
+            return 1;
+        }
         crt_mode = 1;
         user_shift = crt_rt.shift;
         printf("[Main] CRT mode: %s (shift=%u, %u primes, gap_target=%llu, "

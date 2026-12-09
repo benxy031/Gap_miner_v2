@@ -9,6 +9,12 @@
  *                       uncovered positions in [1, gap_target].
  *   Phase 2 (evolution): tournament selection + crossover + mutation +
  *                       local search on non-fixed primes (--ctr-fixed).
+ *   Phase 3 (anneal, --ctr-anneal): incremental simulated annealing with
+ *                       O(1) priced single-prime moves (covering.c).
+ *
+ * --ctr-hunt-shift decouples the header shift from the primorial for
+ * GAP_HUNT covers: the walk b_k = b0 + k*P has no nAdd < 2^shift budget, so
+ * the cover may use every prime with log2(P) <= shift + 191.
  *
  * Output: text CRT file (n_primes / merit / shift / gap_target /
  * n_candidates header followed by "prime offset" lines) that the miner
@@ -77,8 +83,33 @@ static void usage(const char *prog) {
         "  --ctr-fixed  F        Primes frozen during evolution (default 8)\n"
         "  --ctr-ivs    I        Population size for evolution (default 10)\n"
         "  --ctr-range  R        Percent deviation from --ctr-primes (default 0)\n"
+        "  --ctr-anneal          Incremental simulated annealing (minimizes\n"
+        "                        survivors; after --ctr-evolution when both\n"
+        "                        are given, otherwise from a greedy start)\n"
+        "  --ctr-anneal-moves N  Proposals per annealing round (default\n"
+        "                        20000000; 8 rounds, each reheating from the\n"
+        "                        best solution)\n"
+        "  --ctr-hunt-shift S    GAP_HUNT-only geometry: header shift = S and\n"
+        "                        gap_target = merit*(256+S)*ln2, independent\n"
+        "                        of the primorial.  Requires\n"
+        "                        log2(primorial) <= S + 191 (keeps every walk\n"
+        "                        window k < 2^64 inside 256+S bits).  A file\n"
+        "                        whose primorial exceeds 2^(S-ctr-bits) is\n"
+        "                        refused by the miner (mining needs the\n"
+        "                        nAdd < 2^shift budget)\n"
+        "  --ctr-yield-merits L  GAP_HUNT yield objective: after the other\n"
+        "                        phases, anneal for -SUM ln Y(m) over the\n"
+        "                        comma-separated merits L, Y = the expected\n"
+        "                        emitted gaps per window over the walker's\n"
+        "                        scan (covering.h).  Hunt covers only\n"
+        "  --ctr-yield-min-merit M  walk report threshold that sizes the scan\n"
+        "                        (default: the smallest yield merit)\n"
+        "  --ctr-yield-moves N   proposals per yield round (default 200000;\n"
+        "                        12 rounds, each reheating from the best)\n"
+        "  --ctr-seed   N        RNG seed (default: time-based)\n"
         "  --ctr-file   FILE     Output CRT file (required)\n"
         "\n"
+        "--ctr-primes max picks the largest N allowed by --ctr-hunt-shift.\n"
         "Minimum shift = ceil(log2(p1*p2*...*pN)) + ctr-bits.\n"
         "Tip: the original GapMiner docs recommend ctr-merit = target_merit - 1.\n",
         prog, MAX_PRIMES);
@@ -97,6 +128,16 @@ int main(int argc, char **argv) {
     int ctr_fixed = 8;
     int ctr_ivs = 10;
     int ctr_range = 0;
+    int ctr_anneal = 0;
+    unsigned long long ctr_anneal_moves = 20000000ULL;
+    int ctr_hunt_shift = 0;
+    int ctr_primes_max = 0;
+    int have_seed = 0;
+    unsigned long long ctr_seed = 0;
+    double ymerits[16];
+    size_t n_ymerits = 0;
+    double ymin = 0.0;
+    unsigned long long ymoves = 200000ULL;
     const char *ctr_file = NULL;
 
     static const struct option long_opts[] = {
@@ -113,16 +154,28 @@ int main(int argc, char **argv) {
         {"ctr-fixed",      required_argument, NULL, 'f'},
         {"ctr-ivs",        required_argument, NULL, 'i'},
         {"ctr-range",      required_argument, NULL, 'r'},
+        {"ctr-anneal",     no_argument,       NULL, 'A'},
+        {"ctr-anneal-moves", required_argument, NULL, 'M'},
+        {"ctr-hunt-shift", required_argument, NULL, 'H'},
+        {"ctr-seed",       required_argument, NULL, 'S'},
+        {"ctr-yield-merits", required_argument, NULL, 'Y'},
+        {"ctr-yield-min-merit", required_argument, NULL, 'y'},
+        {"ctr-yield-moves", required_argument, NULL, 'Z'},
         {"ctr-file",       required_argument, NULL, 'o'},
         {"help",           no_argument,       NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "Cp:m:b:s:eRLBd:f:i:r:o:h", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "Cp:m:b:s:eRLBd:f:i:r:AM:H:S:Y:y:Z:o:h", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'C': break;
-        case 'p': ctr_primes = atoi(optarg); break;
+        case 'p':
+            if (strcmp(optarg, "max") == 0)
+                ctr_primes_max = 1;
+            else
+                ctr_primes = atoi(optarg);
+            break;
         case 'm': ctr_merit = atof(optarg); break;
         case 'b': ctr_bits = atoi(optarg); break;
         case 's': ctr_strength = atoi(optarg); break;
@@ -134,6 +187,31 @@ int main(int argc, char **argv) {
         case 'f': ctr_fixed = atoi(optarg); break;
         case 'i': ctr_ivs = atoi(optarg); break;
         case 'r': ctr_range = atoi(optarg); break;
+        case 'A': ctr_anneal = 1; break;
+        case 'M': ctr_anneal_moves = strtoull(optarg, NULL, 10); break;
+        case 'H': ctr_hunt_shift = atoi(optarg); break;
+        case 'S': ctr_seed = strtoull(optarg, NULL, 10); have_seed = 1; break;
+        case 'Y': {
+            char *tok = optarg;
+            n_ymerits = 0;
+            while (*tok && n_ymerits < 16) {
+                double v = strtod(tok, &tok);
+                if (v <= 0.0) {
+                    fprintf(stderr, "error: bad --ctr-yield-merits list\n");
+                    return 1;
+                }
+                ymerits[n_ymerits++] = v;
+                if (*tok == ',')
+                    tok++;
+                else if (*tok) {
+                    fprintf(stderr, "error: bad --ctr-yield-merits list\n");
+                    return 1;
+                }
+            }
+            break;
+        }
+        case 'y': ymin = atof(optarg); break;
+        case 'Z': ymoves = strtoull(optarg, NULL, 10); break;
         case 'o': ctr_file = optarg; break;
         case 'h': usage(argv[0]); return 0;
         default:  usage(argv[0]); return 1;
@@ -144,6 +222,27 @@ int main(int argc, char **argv) {
         fprintf(stderr, "error: --ctr-file is required\n\n");
         usage(argv[0]);
         return 1;
+    }
+    if (ctr_primes_max && ctr_hunt_shift <= 0) {
+        fprintf(stderr, "error: --ctr-primes max needs --ctr-hunt-shift\n");
+        return 1;
+    }
+    if (ctr_hunt_shift < 0 || (ctr_hunt_shift > 0 && ctr_hunt_shift < 14)) {
+        fprintf(stderr, "error: --ctr-hunt-shift must be >= 14\n");
+        return 1;
+    }
+    if (ctr_anneal && (ctr_run_objective || ctr_blocks_objective)) {
+        fprintf(stderr, "error: --ctr-anneal minimizes survivors; it cannot be "
+                        "combined with --ctr-run-objective or "
+                        "--ctr-blocks-objective\n");
+        return 1;
+    }
+    gen_primes();
+    if (ctr_primes_max) {
+        ctr_primes = 0;
+        for (int n = 2; n <= MAX_PRIMES; n++)
+            if (primorial_log2(n) <= (double)ctr_hunt_shift + 191.0)
+                ctr_primes = n;
     }
     if (ctr_primes < 2 || ctr_primes > MAX_PRIMES) {
         fprintf(stderr, "error: --ctr-primes must be 2..%d\n", MAX_PRIMES);
@@ -161,8 +260,6 @@ int main(int argc, char **argv) {
     if (ctr_blocks_objective && ctr_difficulty <= 0.0)
         ctr_difficulty = ctr_merit;
 
-    gen_primes();
-
     /* Prime-count search range (--ctr-range lets the tool try nearby
      * counts and keep the one with the fewest candidates). */
     int lo = ctr_primes, hi = ctr_primes;
@@ -175,16 +272,29 @@ int main(int argc, char **argv) {
 
     uint64_t best_res[MAX_PRIMES];
     uint64_t best_cand = UINT64_MAX;
+    double best_obj = HUGE_VAL;
     int best_n = 0, best_shift = 0;
     uint64_t best_gap = 0;
 
     for (int n = lo; n <= hi; n++) {
         double pb = primorial_log2(n);
         int shift = (int)ceil(pb) + ctr_bits;
+        if (ctr_hunt_shift > 0) {
+            if (pb > (double)ctr_hunt_shift + 191.0) {
+                fprintf(stderr, "skip n=%d: log2(primorial)=%.1f exceeds "
+                                "--ctr-hunt-shift %d + 191\n",
+                        n, pb, ctr_hunt_shift);
+                continue;
+            }
+            shift = ctr_hunt_shift;
+        }
+        uint64_t seed = have_seed ? (uint64_t)ctr_seed ^ (uint64_t)n
+                                  : (uint64_t)time(NULL) ^ (uint64_t)n;
         uint64_t gap_size = (uint64_t)ceil(ctr_merit * (256.0 + (double)shift) * log(2.0));
 
         uint64_t residues[MAX_PRIMES];
         uint64_t cand;
+        double obj = 0.0;
         if (ctr_evolution) {
             struct covering_evo_config cfg;
             cfg.strength = (uint32_t)ctr_strength;
@@ -198,10 +308,10 @@ int main(int argc, char **argv) {
             cfg.blocks_objective = ctr_blocks_objective;
             cfg.difficulty_merit = ctr_difficulty;
             cfg.logbase = (256.0 + (double)shift) * log(2.0);
-            cfg.seed = (uint64_t)time(NULL) ^ (uint64_t)n;
+            cfg.seed = seed;
             cand = covering_optimize_evolution(g_primes, (size_t)n, gap_size,
                                                residues, &cfg);
-        } else {
+        } else if (!ctr_anneal) {
             struct covering_config cfg;
             cfg.strength = (uint32_t)ctr_strength;
             cfg.local_sweeps = 8;
@@ -212,12 +322,58 @@ int main(int argc, char **argv) {
             cfg.blocks_objective = ctr_blocks_objective;
             cfg.difficulty_merit = ctr_difficulty;
             cfg.logbase = (256.0 + (double)shift) * log(2.0);
-            cfg.seed = (uint64_t)time(NULL) ^ (uint64_t)n;
+            cfg.seed = seed;
             cand = covering_optimize(g_primes, (size_t)n, gap_size, residues,
                                      &cfg);
         }
+        if (ctr_anneal) {
+            struct covering_anneal_config acfg;
+            memset(&acfg, 0, sizeof(acfg));
+            acfg.moves = (uint64_t)ctr_anneal_moves;
+            acfg.rounds = 8;
+            acfg.use_init = ctr_evolution;
+            acfg.lex_polish = ctr_lex_objective;
+            acfg.seed = seed * 0x9E3779B97F4A7C15ULL + 1;
+            cand = covering_optimize_anneal(g_primes, (size_t)n, gap_size,
+                                            residues, &acfg);
+        }
+        if (cand != 0 && n_ymerits) {
+            struct covering_yield_config ycfg;
+            memset(&ycfg, 0, sizeof(ycfg));
+            double mmin = ymerits[0];
+            for (size_t k = 1; k < n_ymerits; k++)
+                if (ymerits[k] < mmin)
+                    mmin = ymerits[k];
+            covering_hunt_geometry((uint32_t)shift, gap_size,
+                                   ymin > 0.0 ? ymin : mmin, &ycfg);
+            ycfg.merits = ymerits;
+            ycfg.n_targets = n_ymerits;
+            ycfg.moves = (uint64_t)ymoves;
+            ycfg.rounds = 12;
+            ycfg.seed = seed * 0xD1B54A32D192ED03ULL + 7;
+            double y0[16], y1[16];
+            if (covering_hunt_yield(g_primes, residues, (size_t)n, &ycfg,
+                                    y0) != 0) {
+                fprintf(stderr, "error: yield model needs prime 2 in the "
+                                "cover\n");
+                return 1;
+            }
+            cand = covering_optimize_yield(g_primes, (size_t)n, gap_size,
+                                           residues, &ycfg, y1);
+            for (size_t k = 0; k < n_ymerits; k++)
+                obj -= log(y1[k]);
+            for (size_t k = 0; k < n_ymerits; k++)
+                fprintf(stderr, "n=%d yield m>=%.2f: %.4e -> %.4e gaps/window "
+                                "(x%.3f)\n", n, ymerits[k], y0[k], y1[k],
+                        y1[k] / y0[k]);
+        }
+        if (cand == 0)
+            continue;
+        if (!n_ymerits)
+            obj = (double)cand;
 
-        if (cand < best_cand) {
+        if (obj < best_obj) {
+            best_obj = obj;
             best_cand = cand;
             best_n = n;
             best_shift = shift;
@@ -225,6 +381,17 @@ int main(int argc, char **argv) {
             memcpy(best_res, residues, (size_t)n * sizeof(uint64_t));
         }
     }
+
+    if (best_cand == UINT64_MAX) {
+        fprintf(stderr, "error: no prime count in range produced a cover\n");
+        return 1;
+    }
+    double best_pb = primorial_log2(best_n);
+    if (ctr_hunt_shift > 0 && (int)ceil(best_pb) + ctr_bits > best_shift)
+        fprintf(stderr, "note: HUNT-ONLY cover - primorial %.1f bits exceeds "
+                        "shift %d - ctr-bits %d; use it with --gap-hunt (the "
+                        "miner refuses it)\n",
+                best_pb, best_shift, ctr_bits);
 
     FILE *f = fopen(ctr_file, "w");
     if (!f) {
@@ -261,5 +428,9 @@ int main(int argc, char **argv) {
                 : (ctr_run_objective ? " (run objective)"
                                      : (ctr_lex_objective ? " (lex objective)"
                                                           : "")));
+    if (ctr_anneal)
+        fprintf(stderr, "anneal: %llu proposals x 8 rounds%s\n",
+                ctr_anneal_moves,
+                ctr_evolution ? " (started from the evolution result)" : "");
     return 0;
 }

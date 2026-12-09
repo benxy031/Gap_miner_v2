@@ -58,6 +58,91 @@ struct covering_evo_config {
     uint64_t seed;
 };
 
+/* Incremental simulated-annealing covering config.  Minimizes survivors
+ * (uncovered offsets in [1, gap_target)).  Each proposal "move prime i to
+ * class c'" is priced in O(1) from two maintained tables:
+ *   U[i]     = offsets covered ONLY by prime i,
+ *   Z[i][c'] = uncovered offsets j with j == c' (mod p_i),
+ * so the survivor change is U[i] - Z[i][c'] exactly. */
+struct covering_anneal_config {
+    uint64_t moves;      /* proposals per round (0 = 20,000,000) */
+    uint32_t rounds;     /* rounds; every round after the first restarts
+                            (reheats) from the best solution so far (0 = 4) */
+    double t_start;      /* start temperature in survivor units (<=0: 1.5) */
+    double t_end;        /* end temperature (<=0: 0.08) */
+    int use_init;        /* 1 = start from residues_inout (each in [1,p)),
+                            0 = start from a randomized greedy + sweep */
+    uint32_t fixed;      /* first `fixed` primes never move */
+    int lex_polish;      /* 1 = finish with the lex run polish (survivors
+                            never increase; longest covered run tie-break) */
+    uint64_t seed;       /* deterministic seed (0 = fixed default) */
+};
+
+/* Annealing optimizer.  Returns the survivor count of residues_inout as
+ * recounted by covering_count_survivors (0 on allocation failure). */
+uint64_t covering_optimize_anneal(const uint64_t *primes, size_t n_primes,
+                                  uint64_t gap_target,
+                                  uint64_t *residues_inout,
+                                  const struct covering_anneal_config *cfg);
+
+/* GAP_HUNT yield model and optimizer.
+ *
+ * The walker scans t in [span_lo, span_hi) around each window base b_k and
+ * tests only odd t; cover prime p makes b_k + t composite iff
+ * t == c_p + 1 (mod p), where c_p = (p - r_p) mod p is this file's covered
+ * class (the +1 is crt_runtime's adj for a cover that holds "2 1").  Each
+ * uncovered odd t is prime with probability q = prod_p p/(p-1) / logn
+ * (Mertens over the cover primes; the deep sieve only removes composites),
+ * so the expected number of emitted gaps of length >= g per window is
+ *     Y(g) = q * SUM_{a uncovered, a+g < span_hi} (1-q)^S(a, a+g)
+ * with S(a, a+g) the uncovered odd offsets strictly between a and a+g.
+ * Measured against the GPU walk (2026-12-09, gen_crt.md "GAP_HUNT yield
+ * model"): within a few % at m10-m14 and within Poisson noise at m16-m20 for
+ * shift450 p67/p90 covers, and 29.06 vs 29.07 gaps/1000 windows for the
+ * shift1017 covermax file over 1.47M legacy-geometry windows. */
+struct covering_yield_config {
+    int64_t span_lo;        /* first scanned offset t (the walker's
+                               -back_limit) */
+    int64_t span_hi;        /* one past the last scanned offset */
+    double logn;            /* ln of the walked numbers ((255+shift)*ln2 for
+                               the default anchor 2^(255+shift)) */
+    const double *merits;   /* target merits (gap >= ceil(m*logn)) */
+    const double *weights;  /* objective = -SUM w_k ln Y_k (NULL = all 1) */
+    size_t n_targets;
+    uint64_t moves;         /* proposals per round (0 = 2,000,000) */
+    uint32_t rounds;        /* rounds; later rounds reheat from the best
+                               solution (0 = 4) */
+    double t_start;         /* temperature in ln(yield) units (<=0: 0.02) */
+    double t_end;           /* (<=0: 0.0005) */
+    uint32_t fixed;         /* first `fixed` primes never move */
+    uint64_t seed;
+};
+
+/* Fill span_lo/span_hi/logn with the walker's default scan geometry for a
+ * cover of this shift and gap_target at report threshold min_merit (mirrors
+ * gap_hunt.c: back_limit = max(4096, ceil(2*logbase)) rounded even, scan =
+ * max(gap_target + ceil(18*logbase), ceil(min_merit*logbase) +
+ * ceil(2*logbase)), logbase = (256+shift)*ln2, logn = (255+shift)*ln2). */
+void covering_hunt_geometry(uint32_t shift, uint64_t gap_target,
+                            double min_merit,
+                            struct covering_yield_config *cfg);
+
+/* Expected emitted gaps per window for each target (yield_out[n_targets]).
+ * Returns 0 on success, -1 on bad input (the cover must contain "2 1"). */
+int covering_hunt_yield(const uint64_t *primes, const uint64_t *residues,
+                        size_t n_primes,
+                        const struct covering_yield_config *cfg,
+                        double *yield_out);
+
+/* Maximize the hunt yield objective starting from residues_inout (each in
+ * [1,p)).  Returns the survivor count in [1, gap_target) of the result
+ * (0 on failure); yield_out (may be NULL) receives the final Y_k. */
+uint64_t covering_optimize_yield(const uint64_t *primes, size_t n_primes,
+                                 uint64_t gap_target,
+                                 uint64_t *residues_inout,
+                                 const struct covering_yield_config *cfg,
+                                 double *yield_out);
+
 /* Greedy + evolutionary + ILS covering optimization.
  * Returns survivor count; fills residues_out (n_primes entries). */
 uint64_t covering_optimize_evolution(const uint64_t *primes, size_t n_primes,

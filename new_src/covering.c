@@ -611,3 +611,532 @@ uint64_t covering_survivors_run_ge(const uint64_t *primes,
     free(covered);
     return n;
 }
+
+/* ── Incremental simulated annealing (covering_optimize_anneal) ──
+ *
+ * State per position j in [1, gap_target): cnt[j] = number of cover primes
+ * hitting j, xr[j] = XOR of their indices (so the single coverer of a cnt==1
+ * position is xr[j] in O(1)).  Per prime i: cls[i] = covered class
+ * (j == cls[i] mod p_i, cls in [1,p)), U[i] = offsets covered only by i,
+ * Z[i][c] = uncovered offsets in class c mod p_i.  Moving i to c' changes
+ * the survivor count by exactly U[i] - Z[i][c'] (the classes are disjoint),
+ * so a proposal costs O(1); only accepted moves touch the tables. */
+
+struct ann_state {
+    size_t n;
+    uint64_t G;
+    uint32_t *p;
+    uint64_t *fm;      /* fastmod multipliers */
+    uint32_t *cls;
+    uint16_t *cnt;
+    uint16_t *xr;
+    uint32_t *zoff;
+    uint32_t *Z;
+    uint32_t *U;
+    uint64_t surv;
+};
+
+static inline uint32_t ann_mod(uint32_t a, uint64_t m, uint32_t d) {
+#if defined(__SIZEOF_INT128__)
+    uint64_t low = m * a;
+    return (uint32_t)(((unsigned __int128)low * d) >> 64);
+#else
+    (void)m;
+    return a % d;
+#endif
+}
+
+static void ann_free(struct ann_state *s) {
+    free(s->p); free(s->fm); free(s->cls); free(s->cnt); free(s->xr);
+    free(s->zoff); free(s->Z); free(s->U);
+    memset(s, 0, sizeof(*s));
+}
+
+static int ann_alloc(struct ann_state *s, const uint64_t *primes, size_t n,
+                     uint64_t G) {
+    memset(s, 0, sizeof(*s));
+    s->n = n;
+    s->G = G;
+    s->p = (uint32_t *)malloc(n * sizeof(uint32_t));
+    s->fm = (uint64_t *)malloc(n * sizeof(uint64_t));
+    s->cls = (uint32_t *)malloc(n * sizeof(uint32_t));
+    s->cnt = (uint16_t *)malloc(G * sizeof(uint16_t));
+    s->xr = (uint16_t *)malloc(G * sizeof(uint16_t));
+    s->zoff = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+    s->U = (uint32_t *)malloc(n * sizeof(uint32_t));
+    if (!s->p || !s->fm || !s->cls || !s->cnt || !s->xr || !s->zoff || !s->U) {
+        ann_free(s);
+        return 0;
+    }
+    uint64_t tot = 0;
+    for (size_t i = 0; i < n; i++) {
+        s->p[i] = (uint32_t)primes[i];
+        s->fm[i] = UINT64_C(0xFFFFFFFFFFFFFFFF) / s->p[i] + 1;
+        s->zoff[i] = (uint32_t)tot;
+        tot += primes[i];
+    }
+    s->zoff[n] = (uint32_t)tot;
+    s->Z = (uint32_t *)malloc(tot * sizeof(uint32_t));
+    if (!s->Z) {
+        ann_free(s);
+        return 0;
+    }
+    return 1;
+}
+
+/* Rebuild every table from cls[]. */
+static void ann_rebuild(struct ann_state *s) {
+    uint64_t G = s->G;
+    memset(s->cnt, 0, G * sizeof(uint16_t));
+    memset(s->xr, 0, G * sizeof(uint16_t));
+    memset(s->Z, 0, (size_t)s->zoff[s->n] * sizeof(uint32_t));
+    memset(s->U, 0, s->n * sizeof(uint32_t));
+    for (size_t i = 0; i < s->n; i++) {
+        uint32_t p = s->p[i];
+        for (uint64_t j = s->cls[i]; j < G; j += p) {
+            s->cnt[j]++;
+            s->xr[j] ^= (uint16_t)i;
+        }
+    }
+    s->surv = 0;
+    for (uint64_t j = 1; j < G; j++) {
+        if (s->cnt[j] == 0) {
+            s->surv++;
+            for (size_t k = 0; k < s->n; k++)
+                s->Z[s->zoff[k] + ann_mod((uint32_t)j, s->fm[k], s->p[k])]++;
+        } else if (s->cnt[j] == 1) {
+            s->U[s->xr[j]]++;
+        }
+    }
+}
+
+static void ann_apply(struct ann_state *s, size_t i, uint32_t cnew) {
+    uint32_t p = s->p[i];
+    uint64_t G = s->G;
+    size_t n = s->n;
+    for (uint64_t j = s->cls[i]; j < G; j += p) {
+        uint16_t c = --s->cnt[j];
+        s->xr[j] ^= (uint16_t)i;
+        if (c == 0) {
+            s->surv++;
+            for (size_t k = 0; k < n; k++)
+                s->Z[s->zoff[k] + ann_mod((uint32_t)j, s->fm[k], s->p[k])]++;
+        } else if (c == 1) {
+            s->U[s->xr[j]]++;
+        }
+    }
+    uint32_t u = 0;
+    for (uint64_t j = cnew; j < G; j += p) {
+        uint16_t c = s->cnt[j];
+        if (c == 0) {
+            s->surv--;
+            u++;
+            for (size_t k = 0; k < n; k++)
+                s->Z[s->zoff[k] + ann_mod((uint32_t)j, s->fm[k], s->p[k])]--;
+        } else if (c == 1) {
+            s->U[s->xr[j]]--;
+        }
+        s->cnt[j] = (uint16_t)(c + 1);
+        s->xr[j] ^= (uint16_t)i;
+    }
+    s->U[i] = u;
+    s->cls[i] = cnew;
+}
+
+static uint64_t ann_rng(uint64_t *st) {
+    uint64_t x = *st;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *st = x;
+    return x * UINT64_C(0x2545F4914F6CDD1D);
+}
+
+uint64_t covering_optimize_anneal(const uint64_t *primes, size_t n_primes,
+                                  uint64_t gap_target,
+                                  uint64_t *residues_inout,
+                                  const struct covering_anneal_config *cfg) {
+    if (!primes || !residues_inout || n_primes == 0 || n_primes > 65535 ||
+        gap_target < 2 || gap_target > UINT32_MAX || !cfg)
+        return 0;
+
+    uint64_t moves = cfg->moves ? cfg->moves : 20000000ULL;
+    uint32_t rounds = cfg->rounds ? cfg->rounds : 4;
+    double t0 = cfg->t_start > 0.0 ? cfg->t_start : 1.5;
+    double t1 = cfg->t_end > 0.0 ? cfg->t_end : 0.08;
+    if (t1 > t0)
+        t1 = t0;
+    uint64_t rs = cfg->seed ? cfg->seed : 0x9e3779b97f4a7c15ULL;
+    size_t fixed = cfg->fixed < n_primes ? cfg->fixed : n_primes;
+
+    if (!cfg->use_init) {
+        uint8_t *covered = (uint8_t *)malloc(gap_target);
+        int *order = (int *)malloc(n_primes * sizeof(int));
+        if (!covered || !order) {
+            free(covered);
+            free(order);
+            return 0;
+        }
+        g_rng_state = rs;
+        g_run_mode = g_lex_mode = g_blocks_mode = 0;
+        for (size_t k = 0; k < n_primes; k++)
+            order[k] = (int)k;
+        for (size_t k = n_primes - 1; k > 0; k--) {
+            size_t j = (size_t)(rng_next() % (uint64_t)(k + 1));
+            int t = order[k];
+            order[k] = order[j];
+            order[j] = t;
+        }
+        greedy_pass(primes, n_primes, gap_target, residues_inout, covered,
+                    order);
+        local_sweep(primes, n_primes, gap_target, residues_inout);
+        free(covered);
+        free(order);
+    }
+
+    struct ann_state s;
+    if (!ann_alloc(&s, primes, n_primes, gap_target))
+        return 0;
+    size_t *mov = (size_t *)malloc(n_primes * sizeof(size_t));
+    uint32_t *best_cls = (uint32_t *)malloc(n_primes * sizeof(uint32_t));
+    if (!mov || !best_cls) {
+        free(mov);
+        free(best_cls);
+        ann_free(&s);
+        return 0;
+    }
+    size_t n_mov = 0;
+    for (size_t i = 0; i < n_primes; i++) {
+        uint64_t p = primes[i];
+        uint64_t r = residues_inout[i] % p;
+        if (r == 0)
+            r = 1;   /* class 0 would cover the anchor; not a legal residue */
+        s.cls[i] = (uint32_t)((p - r) % p);
+        if (i >= fixed && p > 2)
+            mov[n_mov++] = i;
+    }
+    ann_rebuild(&s);
+    uint64_t best = s.surv;
+    memcpy(best_cls, s.cls, n_primes * sizeof(uint32_t));
+
+    /* Acceptance thresholds for an uphill step of d survivors, refreshed
+       every 4096 proposals as the temperature falls geometrically. */
+    enum { ANN_DMAX = 64, ANN_TICK = 4096 };
+    uint32_t thr[ANN_DMAX + 1];
+
+    for (uint32_t round = 0; n_mov > 0 && round < rounds; round++) {
+        if (round > 0) {
+            memcpy(s.cls, best_cls, n_primes * sizeof(uint32_t));
+            ann_rebuild(&s);
+        }
+        uint64_t ticks = (moves + ANN_TICK - 1) / ANN_TICK;
+        double decay = ticks > 1 ? pow(t1 / t0, 1.0 / (double)(ticks - 1))
+                                 : 1.0;
+        double T = t0;
+        for (uint64_t t = 0; t < ticks; t++, T *= decay) {
+            thr[0] = UINT32_MAX;
+            for (int d = 1; d <= ANN_DMAX; d++)
+                thr[d] = (uint32_t)(exp(-(double)d / T) * 4294967295.0);
+            for (uint32_t m = 0; m < ANN_TICK; m++) {
+                uint64_t x = ann_rng(&rs);
+                size_t i = mov[(uint32_t)x % (uint32_t)n_mov];
+                uint32_t p = s.p[i];
+                uint32_t c = 1 + (uint32_t)((x >> 32) % (uint64_t)(p - 1));
+                if (c == s.cls[i])
+                    continue;
+                int64_t d = (int64_t)s.U[i] - (int64_t)s.Z[s.zoff[i] + c];
+                if (d > 0) {
+                    if (d > ANN_DMAX)
+                        continue;
+                    if ((uint32_t)ann_rng(&rs) >= thr[d])
+                        continue;
+                }
+                ann_apply(&s, i, c);
+                if (s.surv < best) {
+                    best = s.surv;
+                    memcpy(best_cls, s.cls, n_primes * sizeof(uint32_t));
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < n_primes; i++) {
+        uint64_t p = primes[i];
+        residues_inout[i] = (p - best_cls[i]) % p;
+    }
+    free(mov);
+    free(best_cls);
+    ann_free(&s);
+
+    if (cfg->lex_polish) {
+        g_run_mode = 0;
+        g_blocks_mode = 0;
+        g_lex_mode = 1;
+        run_polish(primes, n_primes, gap_target, residues_inout);
+        g_lex_mode = 0;
+    }
+    return covering_count_survivors(primes, residues_inout, n_primes,
+                                    gap_target);
+}
+
+/* ── GAP_HUNT yield model / optimizer (see covering.h) ──
+ *
+ * Works on the walker's odd offsets only: slot s <-> t = t0 + 2s with t0 the
+ * first odd offset >= span_lo.  Cover prime p (odd) marks t == c+1 (mod p),
+ * i.e. slots s == (c+1-t0)/2 (mod p). */
+
+struct yld_state {
+    size_t n;
+    uint32_t *p;
+    uint32_t *inv2;
+    uint32_t *cls;
+    uint16_t *cnt;
+    uint32_t *pre;
+    uint32_t ns;
+    int64_t t0;
+    int64_t span_hi;
+    double q;
+    double *powt;
+    size_t nt;
+    uint32_t *h;
+    int64_t *amax;     /* last valid start slot per target, -1 = none */
+    double *w;
+    double *y;
+};
+
+static void yld_free(struct yld_state *s) {
+    free(s->p); free(s->inv2); free(s->cls); free(s->cnt); free(s->pre);
+    free(s->powt); free(s->h); free(s->amax); free(s->w); free(s->y);
+    memset(s, 0, sizeof(*s));
+}
+
+static uint32_t yld_s0(const struct yld_state *s, size_t i, uint32_t c) {
+    int64_t p = s->p[i];
+    int64_t d = ((int64_t)c + 1 - s->t0) % p;
+    if (d < 0)
+        d += p;
+    return (uint32_t)(((uint64_t)d * s->inv2[i]) % (uint64_t)p);
+}
+
+static void yld_mark(struct yld_state *s, size_t i, uint32_t c, int delta) {
+    uint32_t p = s->p[i];
+    if (p == 2)
+        return;   /* prime 2 is the odd-offset restriction itself */
+    for (uint32_t k = yld_s0(s, i, c); k < s->ns; k += p)
+        s->cnt[k] = (uint16_t)(s->cnt[k] + delta);
+}
+
+/* Returns -SUM w_k ln Y_k and fills s->y. */
+static double yld_eval(struct yld_state *s) {
+    uint32_t ns = s->ns;
+    s->pre[0] = 0;
+    for (uint32_t k = 0; k < ns; k++)
+        s->pre[k + 1] = s->pre[k] + (s->cnt[k] == 0);
+    double e = 0.0;
+    for (size_t t = 0; t < s->nt; t++) {
+        double sum = 0.0;
+        uint32_t h = s->h[t];
+        for (int64_t a = 0; a <= s->amax[t]; a++) {
+            if (s->cnt[a])
+                continue;
+            uint64_t end = (uint64_t)a + h;
+            if (end >= ns)
+                end = ns - 1;
+            sum += s->powt[s->pre[end + 1] - s->pre[a + 1]];
+        }
+        s->y[t] = s->q * sum;
+        e -= s->w[t] * log(s->y[t] > 1e-300 ? s->y[t] : 1e-300);
+    }
+    return e;
+}
+
+static int yld_init(struct yld_state *s, const uint64_t *primes,
+                    const uint64_t *residues, size_t n,
+                    const struct covering_yield_config *cfg) {
+    memset(s, 0, sizeof(*s));
+    if (!primes || !residues || !cfg || n == 0 || n > 65535 ||
+        cfg->n_targets == 0 || !cfg->merits || cfg->logn <= 0.0 ||
+        cfg->span_hi <= cfg->span_lo + 2)
+        return -1;
+    int have_two = 0;
+    for (size_t i = 0; i < n; i++)
+        if (primes[i] == 2 && residues[i] % 2 == 1)
+            have_two = 1;
+    if (!have_two)
+        return -1;
+    s->n = n;
+    s->t0 = cfg->span_lo + ((cfg->span_lo % 2 == 0) ? 1 : 0);
+    s->span_hi = cfg->span_hi;
+    s->ns = (uint32_t)((cfg->span_hi - s->t0 + 1) / 2);
+    s->nt = cfg->n_targets;
+    s->p = (uint32_t *)malloc(n * sizeof(uint32_t));
+    s->inv2 = (uint32_t *)malloc(n * sizeof(uint32_t));
+    s->cls = (uint32_t *)malloc(n * sizeof(uint32_t));
+    s->cnt = (uint16_t *)calloc(s->ns, sizeof(uint16_t));
+    s->pre = (uint32_t *)malloc((s->ns + 1) * sizeof(uint32_t));
+    s->powt = (double *)malloc((s->ns + 1) * sizeof(double));
+    s->h = (uint32_t *)malloc(s->nt * sizeof(uint32_t));
+    s->amax = (int64_t *)malloc(s->nt * sizeof(int64_t));
+    s->w = (double *)malloc(s->nt * sizeof(double));
+    s->y = (double *)malloc(s->nt * sizeof(double));
+    if (!s->p || !s->inv2 || !s->cls || !s->cnt || !s->pre || !s->powt ||
+        !s->h || !s->amax || !s->w || !s->y) {
+        yld_free(s);
+        return -2;
+    }
+    double mert = 1.0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t p = primes[i];
+        s->p[i] = (uint32_t)p;
+        s->inv2[i] = (uint32_t)((p + 1) / 2);
+        uint64_t r = residues[i] % p;
+        if (r == 0)
+            r = 1;
+        s->cls[i] = (uint32_t)((p - r) % p);
+        mert *= (double)p / (double)(p - 1);
+    }
+    s->q = mert / cfg->logn;
+    for (uint32_t k = 0; k <= s->ns; k++)
+        s->powt[k] = pow(1.0 - s->q, (double)k);
+    for (size_t t = 0; t < s->nt; t++) {
+        int64_t g = (int64_t)ceil(cfg->merits[t] * cfg->logn);
+        s->h[t] = (uint32_t)((g - 1) / 2);
+        /* start slot a qualifies iff t0 + 2a + g < span_hi */
+        int64_t lim = cfg->span_hi - g - s->t0 - 1;
+        s->amax[t] = lim < 0 ? -1 : lim / 2;
+        if (s->amax[t] >= (int64_t)s->ns)
+            s->amax[t] = (int64_t)s->ns - 1;
+        s->w[t] = cfg->weights ? cfg->weights[t] : 1.0;
+    }
+    for (size_t i = 0; i < n; i++)
+        yld_mark(s, i, s->cls[i], +1);
+    return 0;
+}
+
+void covering_hunt_geometry(uint32_t shift, uint64_t gap_target,
+                            double min_merit,
+                            struct covering_yield_config *cfg) {
+    double logbase = (256.0 + (double)shift) * log(2.0);
+    uint64_t back = (uint64_t)ceil(2.0 * logbase);
+    if (back < 4096)
+        back = 4096;
+    if (back & 1ULL)
+        back++;
+    uint64_t scan = gap_target + (uint64_t)ceil(18.0 * logbase);
+    uint64_t need = (uint64_t)ceil(min_merit * logbase) +
+                    (uint64_t)ceil(2.0 * logbase);
+    if (need > scan)
+        scan = need;
+    cfg->span_lo = -(int64_t)back;
+    cfg->span_hi = (int64_t)scan;
+    cfg->logn = (255.0 + (double)shift) * log(2.0);
+}
+
+int covering_hunt_yield(const uint64_t *primes, const uint64_t *residues,
+                        size_t n_primes,
+                        const struct covering_yield_config *cfg,
+                        double *yield_out) {
+    struct yld_state s;
+    if (yld_init(&s, primes, residues, n_primes, cfg) != 0)
+        return -1;
+    yld_eval(&s);
+    if (yield_out)
+        memcpy(yield_out, s.y, s.nt * sizeof(double));
+    yld_free(&s);
+    return 0;
+}
+
+uint64_t covering_optimize_yield(const uint64_t *primes, size_t n_primes,
+                                 uint64_t gap_target,
+                                 uint64_t *residues_inout,
+                                 const struct covering_yield_config *cfg,
+                                 double *yield_out) {
+    struct yld_state s;
+    if (yld_init(&s, primes, residues_inout, n_primes, cfg) != 0)
+        return 0;
+    uint64_t moves = cfg->moves ? cfg->moves : 2000000ULL;
+    uint32_t rounds = cfg->rounds ? cfg->rounds : 4;
+    double t0 = cfg->t_start > 0.0 ? cfg->t_start : 0.02;
+    double t1 = cfg->t_end > 0.0 ? cfg->t_end : 0.0005;
+    if (t1 > t0)
+        t1 = t0;
+    uint64_t rs = cfg->seed ? cfg->seed : 0x9e3779b97f4a7c15ULL;
+    size_t fixed = cfg->fixed < n_primes ? cfg->fixed : n_primes;
+
+    size_t *mov = (size_t *)malloc(n_primes * sizeof(size_t));
+    uint32_t *best_cls = (uint32_t *)malloc(n_primes * sizeof(uint32_t));
+    if (!mov || !best_cls) {
+        free(mov);
+        free(best_cls);
+        yld_free(&s);
+        return 0;
+    }
+    size_t n_mov = 0;
+    for (size_t i = fixed; i < n_primes; i++)
+        if (s.p[i] > 2)
+            mov[n_mov++] = i;
+
+    double e = yld_eval(&s);
+    double best = e;
+    memcpy(best_cls, s.cls, n_primes * sizeof(uint32_t));
+
+    for (uint32_t round = 0; n_mov > 0 && round < rounds; round++) {
+        if (round > 0) {
+            for (size_t i = 0; i < n_primes; i++) {
+                if (s.cls[i] != best_cls[i]) {
+                    yld_mark(&s, i, s.cls[i], -1);
+                    s.cls[i] = best_cls[i];
+                    yld_mark(&s, i, s.cls[i], +1);
+                }
+            }
+            e = yld_eval(&s);
+        }
+        double decay = moves > 1 ? pow(t1 / t0, 1.0 / (double)(moves - 1))
+                                 : 1.0;
+        double T = t0;
+        for (uint64_t m = 0; m < moves; m++, T *= decay) {
+            uint64_t x = ann_rng(&rs);
+            size_t i = mov[(uint32_t)x % (uint32_t)n_mov];
+            uint32_t p = s.p[i];
+            uint32_t c = 1 + (uint32_t)((x >> 32) % (uint64_t)(p - 1));
+            uint32_t old = s.cls[i];
+            if (c == old)
+                continue;
+            yld_mark(&s, i, old, -1);
+            yld_mark(&s, i, c, +1);
+            double e2 = yld_eval(&s);
+            double d = e2 - e;
+            if (d <= 0.0 ||
+                (double)(ann_rng(&rs) >> 11) * (1.0 / 9007199254740992.0) <
+                    exp(-d / T)) {
+                s.cls[i] = c;
+                e = e2;
+                if (e < best) {
+                    best = e;
+                    memcpy(best_cls, s.cls, n_primes * sizeof(uint32_t));
+                }
+            } else {
+                yld_mark(&s, i, c, -1);
+                yld_mark(&s, i, old, +1);
+            }
+        }
+    }
+
+    for (size_t i = 0; i < n_primes; i++) {
+        if (s.cls[i] != best_cls[i]) {
+            yld_mark(&s, i, s.cls[i], -1);
+            s.cls[i] = best_cls[i];
+            yld_mark(&s, i, s.cls[i], +1);
+        }
+        uint64_t p = primes[i];
+        residues_inout[i] = (p - best_cls[i]) % p;
+    }
+    yld_eval(&s);
+    if (yield_out)
+        memcpy(yield_out, s.y, s.nt * sizeof(double));
+    free(mov);
+    free(best_cls);
+    yld_free(&s);
+    return covering_count_survivors(primes, residues_inout, n_primes,
+                                    gap_target);
+}

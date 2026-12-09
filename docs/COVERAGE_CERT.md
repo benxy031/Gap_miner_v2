@@ -147,6 +147,26 @@ digits**. The rate is the reason to run this geometry at all: 514-bit
   restarts; no exact global optimum is computed.
 - Deployment: **certified, not deployed** — fleet lines pending user decision.
 
+## Certificate G — incremental annealing re-check of the certified files (issued 2026-12-09)
+
+- Tool: `bin/cover_max --file <crt> --anneal --seconds 120 --seed 11`
+  (`covering_optimize_anneal`, O(1) priced single-prime moves, ~11M
+  proposals/s, reheats from the best plus a fresh greedy start every 4th
+  call).  The same engine rebuilds the p74 value 1141 from a fresh greedy
+  start in 10 s (`--primes 74 --with-two --gap-target 15867 --anneal`).
+- Results (certified -> anneal): p67 `shift450_p67_covermax_m30` 1101 -> **1096**,
+  p43 `shift258_p43_covermax_m40` 1294 -> **1291**, p74
+  `shift507_p74_lex_m30` 1141 -> **1140**, p98 `shift720_p98_covermax_m23`
+  952 -> **951**; unchanged: `shift720_p98_covermax_m30` 1325,
+  `shift720_p98_lex_m40` 1857, `shift1017_p130_covermax_m30` 1544,
+  `shift998_p128_covermax_m40` 2177 (the last two also under 200M-1000M
+  proposal schedules for 180 s).
+- Layer: *exact fact* (counts recomputed by the repo evaluator, MATCH).  The
+  improved residue sets were NOT written into `data/crt/m23`: a 0.1-0.45 %
+  candidate cut is below the noise of every measured mining or hunt rate, and
+  the hunt covers that do matter are designed by a different objective
+  (`docs/COVER_HUNT_YIELD.md`).  Re-create any of them with `--out`.
+
 ## Deployment record
 
 | Change | File |

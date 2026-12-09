@@ -79,6 +79,33 @@ Usage: bin/gen_crt --calc-ctr --ctr-primes N --ctr-file FILE [options]
                         D >> run length -- see the factorization above; the
                         flag is kept only so old command lines still parse.
   --ctr-range  R        Percent deviation from --ctr-primes (default 0)
+  --ctr-anneal          Incremental simulated annealing (minimizes
+                        survivors; runs after --ctr-evolution when both
+                        are given, otherwise from a greedy start).  Every
+                        single-prime move is priced in O(1); ~11M
+                        proposals/s, reaches the certified p74 value
+                        (1141) from scratch in ~10 s.  Default: off
+  --ctr-anneal-moves N  Proposals per annealing round (default 20000000;
+                        8 rounds, each reheating from the best solution)
+  --ctr-hunt-shift S    GAP_HUNT-only geometry: header shift = S and
+                        gap_target = merit*(256+S)*ln2, independent of the
+                        primorial.  Requires log2(primorial) <= S + 191
+                        (keeps every walk window k < 2^64 inside 256+S
+                        bits).  Default: off (shift derived from the
+                        primorial).  The miner refuses such a file
+  --ctr-primes max      With --ctr-hunt-shift: the largest prime count
+                        that fits (e.g. 90 at shift 450, 226 at 1784)
+  --ctr-yield-merits L  GAP_HUNT yield objective: after the other phases,
+                        anneal for -SUM ln Y(m) over the comma-separated
+                        merits L (Y = expected emitted gaps per window over
+                        the walker's real scan, see "GAP_HUNT yield model"
+                        below).  Default: off.  For hunt covers only
+  --ctr-yield-min-merit M  Walk report threshold that sizes the scan
+                        (default: the smallest yield merit)
+  --ctr-yield-moves N   Proposals per yield round (default 200000; 12
+                        rounds, each reheating from the best)
+  --ctr-seed   N        RNG seed (default: time-based; set it for a
+                        reproducible file)
   --ctr-file   FILE     Output CRT file (required)
   --help                Show this help message
 ```
@@ -195,6 +222,77 @@ scripts/gen_crt_batch.sh --only 128 --merit 40 --run-objective
 
 (Measured worse for mining at shift 998 — σ 1.87 → 1.40 — so the default
 survivor objective stays; the flag exists for the experiment/analysis.)
+
+- **Incremental annealing (`--ctr-anneal`)**: fewest candidates for a fixed
+  geometry in seconds.  On the certified files it matches or slightly beats
+  them (p67 1101 → 1096, p43 1294 → 1291, p74 1141 → 1140, p98/m23 952 → 951,
+  the others unchanged) — the density axis of a MINING cover is saturated,
+  see `docs/COVER_HUNT_YIELD.md` §2.
+
+```bash
+./bin/gen_crt --calc-ctr --ctr-primes 74 --ctr-merit 30 --ctr-bits 8 \
+  --ctr-anneal --ctr-lex-objective --ctr-seed 1 --ctr-file my_crt_ann.txt
+```
+
+## Hunt covers (`--gap-hunt`): prime budget and yield objective
+
+A block cover must keep `primorial < 2^shift` (`nAdd < 2^shift`).  The hunt
+has no nAdd: it walks `b_k = b0 + k*P` from `2^(255+shift)`, so a hunt cover
+may use every prime with `log2(P) <= shift + 191` (the walk then stays inside
+the nominal `256+shift` bits for every `k < 2^64`) — 90 primes instead of 67 at
+shift 450, 226 instead of 207 at shift 1784.  The miner refuses such a file
+(`GAP_HUNT-only cover`).
+
+What a hunt cover should maximize is not its candidate count but the gaps the
+walker emits.  `--ctr-yield-merits` anneals for the GAP_HUNT yield model
+
+```
+Y(g) = q * SUM_{a uncovered, a+g < span_hi} (1-q)^S(a, a+g),
+q = prod_{p in cover} p/(p-1) / ln N
+```
+
+over the walker's real scan `[-back_limit, gap_target + 18*logbase)` (odd
+offsets, `S` = uncovered offsets strictly inside the gap).  The model
+reproduces the measured hunt yield to a few % from merit 10 to 20 on every
+cover checked (shifts 450/507/1017/1784) - see `docs/COVER_HUNT_YIELD.md`.
+
+The yield SA is only as good as its seed.  From scratch (`gen_crt
+--ctr-anneal --ctr-yield-merits`) it measured x2.15 the fleet cover's m16-m20
+gaps per window at shift 450; seeded from the ILS-optimized fleet cover
+extended to the hunt budget (`cover_max --extend-to`, below) it measured
+**x5.1 (m16) to x5.7 (m20)** per window and x4.85-x5.44 per GPU-hour, with
+every emitted gap exact.  At 1017 and 1784
+the from-scratch path even ends below the shipped covers in the model.  So:
+
+```bash
+# recommended: extend the best existing cover, then anneal the yield
+./bin/cover_max --file data/crt/m23/shift450_p67_covermax_m30.txt \
+  --extend-to 999 --yield-merits 16,18,20,22 --yield-min-merit 16 \
+  --optimize-yield --moves 200000 --seconds 900 --seed 2 \
+  --out data/crt/hunt/shift450_p90_ext_m30.txt
+
+# from scratch (weaker; run several --ctr-seed values, keep the best model
+# objective - seeds differ by up to 1.4x in predicted yield)
+./bin/gen_crt --calc-ctr --ctr-primes max --ctr-hunt-shift 450 --ctr-merit 30 \
+  --ctr-anneal --ctr-yield-merits 16,18,20,22 --ctr-seed 7 \
+  --ctr-file /tmp/scratch_hunt.txt
+
+# predicted gaps/window of any cover for the walker's default scan
+./bin/cover_max --file data/crt/hunt/shift450_p90_ext_m30.txt \
+  --yield-merits 16,18,20,22 --yield-min-merit 16
+```
+
+`--extend-to N` stops at the hunt budget (`log2(P) <= shift + 191`) and
+places each new prime on the class covering the most survivors in
+`[1, gap_target)`.  `--ctr-anneal` alone (fewest candidates) is a MINING
+tool: as a hunt cover it measured only x1.12 per window.
+
+Choose `--ctr-yield-merits` from the report threshold you will run up to the
+depth you hunt for, and `--ctr-yield-min-merit` equal to that report threshold
+(it sizes the scan exactly as `gap_hunt.c` does).  The objective is
+`-SUM ln Y(m)` with equal weights, so it may trade a deep target for a shallow
+one (one shift-1017 run bought x1.32 at m18 for x0.90 at m24); for record
+hunting list only the deep merits.
 
 ## File format
 

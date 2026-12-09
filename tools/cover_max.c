@@ -19,6 +19,29 @@
  *   --exact N --gap-target G    exhaustive DFS over all residue choices for
  *                          the first N odd primes (small N only) — the true
  *                          optimum, used to calibrate the greedy gap.
+ *   --anneal               replace the ILS/pair-sweep search with the
+ *                          incremental simulated annealing engine
+ *                          (covering_optimize_anneal): O(1) priced moves,
+ *                          repeated reheats from the best solution, a fresh
+ *                          greedy start every 4th call.  --moves N sets the
+ *                          proposals per call (default 20,000,000);
+ *                          --t-start/--t-end the geometric temperature
+ *                          schedule in survivor units (default 1.5 -> 0.08).
+ *   --with-two             in --primes mode, include prime 2 (as every CRT
+ *                          file does) before the first N-1 odd primes.
+ *   --shift S --merit M    header values for --out in --primes mode.
+ *   --yield-merits a,b,..  report the GAP_HUNT yield model (expected emitted
+ *                          gaps per window at each merit, covering.h) for
+ *                          the walker's default scan geometry of this file
+ *                          (--yield-min-merit M = the walk's report
+ *                          threshold, default the smallest target merit).
+ *   --optimize-yield       with --file and --yield-merits: anneal the
+ *                          residues for -SUM ln Y_k instead of survivors.
+ *   --extend-to N          with --file: append the next primes until the
+ *                          cover holds N (each placed on the class covering
+ *                          the most survivors in [1, gap_target)) - seeds a
+ *                          hunt-only cover from an optimized file.  Refuses
+ *                          N with log2(primorial) > shift + 191.
  *
  * Links build/new_src/covering.o for the repo's own evaluator (cross-check).
  */
@@ -31,6 +54,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <signal.h>
+#include <math.h>
 
 #include "covering.h"
 
@@ -412,6 +436,15 @@ int main(int argc, char **argv) {
     int exact_mode = 0;
     unsigned long seconds = 120;
     uint64_t seed = 20260907;
+    int anneal = 0;
+    int with_two = 0;
+    uint64_t moves = 20000000ULL;
+    double t_start = 0.0, t_end = 0.0;
+    double ymerits[16];
+    size_t n_ymerits = 0;
+    double ymin = 0.0;
+    int optimize_yield = 0;
+    unsigned long extend_to = 0;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--file") && i + 1 < argc)
@@ -429,6 +462,37 @@ int main(int argc, char **argv) {
             seed = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--out") && i + 1 < argc)
             out = argv[++i];
+        else if (!strcmp(argv[i], "--anneal"))
+            anneal = 1;
+        else if (!strcmp(argv[i], "--moves") && i + 1 < argc)
+            moves = strtoull(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--t-start") && i + 1 < argc)
+            t_start = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--t-end") && i + 1 < argc)
+            t_end = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--yield-merits") && i + 1 < argc) {
+            char *tok = argv[++i];
+            while (tok && *tok && n_ymerits < 16) {
+                ymerits[n_ymerits++] = strtod(tok, &tok);
+                if (*tok == ',')
+                    tok++;
+            }
+        } else if (!strcmp(argv[i], "--yield-min-merit") && i + 1 < argc)
+            ymin = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--optimize-yield"))
+            optimize_yield = 1;
+        else if (!strcmp(argv[i], "--extend-to") && i + 1 < argc)
+            extend_to = strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--with-two"))
+            with_two = 1;
+        else if (!strcmp(argv[i], "--shift") && i + 1 < argc)
+            g_shift = strtoull(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--merit") && i + 1 < argc)
+            snprintf(g_merit, sizeof(g_merit), "%s", argv[++i]);
+        else {
+            fprintf(stderr, "unknown or incomplete option: %s\n", argv[i]);
+            return 1;
+        }
     }
 
     static uint64_t primes[4096], residues[4096];
@@ -450,6 +514,11 @@ int main(int argc, char **argv) {
                check == file_nc ? "(MATCH)" : "(MISMATCH!)");
     } else if (n_primes >= 1 && gap_target > 1) {
         n = 0;
+        if (with_two && !exact_mode) {
+            primes[n] = 2;
+            residues[n] = 1;
+            n++;
+        }
         for (uint64_t p = 3; n < n_primes; p += 2) {
             int isp = 1;
             for (uint64_t d = 3; d * d <= p; d += 2)
@@ -461,8 +530,60 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "usage: cover_max --file <crt> [--seconds N] [--seed N]\n"
                 "       cover_max --primes N --gap-target G [--seconds N]\n"
-                "       cover_max --exact N --gap-target G\n");
+                "                 [--with-two] [--shift S --merit M --out F]\n"
+                "       cover_max --exact N --gap-target G\n"
+                "       add --anneal [--moves N] to either search mode\n");
         return 1;
+    }
+
+    if (extend_to > n) {
+        if (!file || !g_shift || extend_to > 4096) {
+            fprintf(stderr, "--extend-to needs --file and at most 4096 "
+                            "primes\n");
+            return 1;
+        }
+        double lp = 0.0;
+        for (size_t i = 0; i < n; i++)
+            lp += log2((double)primes[i]);
+        uint8_t *cov = (uint8_t *)calloc(gap_target, 1);
+        if (!cov)
+            return 1;
+        mark_all(cov, gap_target, primes, residues, n);
+        uint64_t p = primes[n - 1];
+        while (n < extend_to) {
+            int isp;
+            do {
+                p += 2;
+                isp = 1;
+                for (uint64_t d = 3; d * d <= p; d += 2)
+                    if (p % d == 0) { isp = 0; break; }
+            } while (!isp);
+            if (lp + log2((double)p) > (double)g_shift + 191.0) {
+                fprintf(stderr, "[cover_max] --extend-to stops at %zu primes: "
+                                "%llu would exceed log2(P) <= shift + 191\n",
+                        n, (unsigned long long)p);
+                break;
+            }
+            uint64_t best_r = 1, best_c = 0;
+            for (uint64_t r = 1; r < p; r++) {
+                uint64_t c = marginal(cov, gap_target, p, r);
+                if (c > best_c) {
+                    best_c = c;
+                    best_r = r;
+                }
+            }
+            primes[n] = p;
+            residues[n] = best_r;
+            for (uint64_t j = first_hit(p, best_r); j < gap_target; j += p)
+                cov[j] = 1;
+            lp += log2((double)p);
+            n++;
+        }
+        free(cov);
+        printf("[cover_max] extended to %zu primes (p_max %llu, log2 P %.1f, "
+               "shift %llu: HUNT-ONLY when > shift)\n", n,
+               (unsigned long long)primes[n - 1], lp,
+               (unsigned long long)g_shift);
     }
 
     double denom = (double)(gap_target - 1);
@@ -470,6 +591,89 @@ int main(int argc, char **argv) {
     if (file) {
         printf("[cover_max] baseline: survivors=%llu coverage=%.4f%%\n",
                (unsigned long long)base, 100.0 * (1.0 - (double)base / denom));
+    }
+
+    if (n_ymerits) {
+        if (!file || !g_shift) {
+            fprintf(stderr, "--yield-merits needs --file (shift header)\n");
+            return 1;
+        }
+        struct covering_yield_config yc;
+        memset(&yc, 0, sizeof(yc));
+        double mmin = ymerits[0];
+        for (size_t k = 1; k < n_ymerits; k++)
+            if (ymerits[k] < mmin)
+                mmin = ymerits[k];
+        covering_hunt_geometry((uint32_t)g_shift, gap_target,
+                               ymin > 0.0 ? ymin : mmin, &yc);
+        yc.merits = ymerits;
+        yc.n_targets = n_ymerits;
+        double y[16];
+        if (covering_hunt_yield(primes, residues, n, &yc, y) != 0) {
+            fprintf(stderr, "yield model needs a cover holding \"2 1\"\n");
+            return 1;
+        }
+        printf("[cover_max] yield geometry: span [%lld, %lld) logn=%.4f\n",
+               (long long)yc.span_lo, (long long)yc.span_hi, yc.logn);
+        for (size_t k = 0; k < n_ymerits; k++)
+            printf("[cover_max] yield m>=%.2f: %.4e gaps/window\n",
+                   ymerits[k], y[k]);
+        if (!optimize_yield)
+            return 0;
+        signal(SIGALRM, on_alarm);
+        alarm((unsigned int)seconds);
+        uint64_t best_res[4096], trial[4096];
+        memcpy(best_res, residues, n * sizeof(uint64_t));
+        double best_obj = 0.0;
+        for (size_t k = 0; k < n_ymerits; k++)
+            best_obj -= log(y[k]);
+        uint64_t start = (uint64_t)time(NULL);
+        unsigned long calls = 0;
+        uint64_t best_surv = base;
+        while (!g_timeout) {
+            memcpy(trial, best_res, n * sizeof(uint64_t));
+            yc.moves = moves;
+            yc.rounds = 1;
+            yc.t_start = t_start;
+            yc.t_end = t_end;
+            yc.seed = seed + (uint64_t)calls * 0x9E3779B97F4A7C15ULL + 1;
+            double y2[16];
+            uint64_t s = covering_optimize_yield(primes, n, gap_target, trial,
+                                                 &yc, y2);
+            if (!s) {
+                fprintf(stderr, "[cover_max] yield optimizer failed\n");
+                return 1;
+            }
+            double obj = 0.0;
+            for (size_t k = 0; k < n_ymerits; k++)
+                obj -= log(y2[k]);
+            if (obj < best_obj - 1e-12) {
+                best_obj = obj;
+                best_surv = s;
+                memcpy(best_res, trial, n * sizeof(uint64_t));
+                printf("[cover_max] yield call %lu: survivors=%llu",
+                       calls, (unsigned long long)s);
+                for (size_t k = 0; k < n_ymerits; k++)
+                    printf("  m%.1f %.4e (x%.3f)", ymerits[k], y2[k],
+                           y2[k] / y[k]);
+                printf("  (elapsed %llus)\n",
+                       (unsigned long long)((uint64_t)time(NULL) - start));
+                fflush(stdout);
+            }
+            calls++;
+        }
+        printf("[cover_max] DONE yield calls=%lu best_survivors=%llu "
+               "objective=%.6f\n", calls, (unsigned long long)best_surv,
+               best_obj);
+        if (out) {
+            uint64_t check = covering_count_survivors(primes, best_res, n,
+                                                      gap_target);
+            if (write_crt_file(out, primes, best_res, n, gap_target,
+                               check) == 0)
+                printf("[cover_max] wrote %s (%llu candidates)\n", out,
+                       (unsigned long long)check);
+        }
+        return 0;
     }
 
     if (exact_mode) {
@@ -517,7 +721,47 @@ int main(int argc, char **argv) {
     unsigned long restarts = 0;
     uint64_t base_res[4096];
     memcpy(base_res, residues, n * sizeof(uint64_t));
-    while (!g_timeout) {
+    if (anneal) {
+        int have_best = 0;
+        if (file) {
+            memcpy(best_res, residues, n * sizeof(uint64_t));
+            best_surv = base;
+            have_best = 1;
+        }
+        while (!g_timeout) {
+            uint64_t trial[4096];
+            struct covering_anneal_config ac;
+            memset(&ac, 0, sizeof(ac));
+            ac.moves = moves;
+            ac.rounds = 1;
+            ac.t_start = t_start;
+            ac.t_end = t_end;
+            ac.seed = seed + (uint64_t)restarts * 0x9E3779B97F4A7C15ULL + 1;
+            ac.use_init = have_best && (restarts % 4 != 3);
+            if (ac.use_init)
+                memcpy(trial, best_res, n * sizeof(uint64_t));
+            uint64_t s = covering_optimize_anneal(primes, n, gap_target,
+                                                  trial, &ac);
+            if (s == 0 && gap_target > 1) {
+                fprintf(stderr, "[cover_max] anneal failed (allocation)\n");
+                break;
+            }
+            if (s < best_surv) {
+                best_surv = s;
+                memcpy(best_res, trial, n * sizeof(uint64_t));
+                have_best = 1;
+                printf("[cover_max] anneal call %lu (%s): survivors=%llu "
+                       "coverage=%.4f%% (elapsed %llus)\n", restarts,
+                       ac.use_init ? "reheat" : "fresh",
+                       (unsigned long long)best_surv,
+                       100.0 * (1.0 - (double)best_surv / denom),
+                       (unsigned long long)((uint64_t)time(NULL) - start));
+                fflush(stdout);
+            }
+            restarts++;
+        }
+    }
+    while (!anneal && !g_timeout) {
         uint64_t trial[4096];
         uint64_t s;
         if (file && (restarts % 2 == 0)) {

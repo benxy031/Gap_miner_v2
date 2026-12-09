@@ -201,6 +201,46 @@ int main(void) {
         free(res_b);
     }
 
+    /* Test 4: incremental annealing returns a legal cover whose reported
+       survivor count is the recount, and it beats a low-strength greedy. */
+    {
+        size_t n = 74;
+        uint64_t gap_target = 15867;
+        uint64_t *res_g = (uint64_t *)malloc(n * sizeof(uint64_t));
+        uint64_t *res_a = (uint64_t *)malloc(n * sizeof(uint64_t));
+        struct covering_config cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.strength = 2;
+        cfg.local_sweeps = 4;
+        cfg.seed = 11;
+        uint64_t surv_g = covering_optimize(primes, n, gap_target, res_g, &cfg);
+
+        struct covering_anneal_config ac;
+        memset(&ac, 0, sizeof(ac));
+        ac.moves = 4000000;
+        ac.rounds = 2;
+        ac.seed = 11;
+        uint64_t surv_a = covering_optimize_anneal(primes, n, gap_target,
+                                                   res_a, &ac);
+        uint64_t recount = covering_count_survivors(primes, res_a, n,
+                                                    gap_target);
+        int legal = 1;
+        for (size_t i = 0; i < n; i++)
+            if (res_a[i] == 0 || res_a[i] >= primes[i])
+                legal = 0;
+        printf("  anneal survivors=%llu (recount %llu) vs greedy %llu\n",
+               (unsigned long long)surv_a, (unsigned long long)recount,
+               (unsigned long long)surv_g);
+        if (!legal || surv_a != recount || surv_a > surv_g) {
+            printf("  FAIL: anneal result illegal, miscounted or worse\n");
+            failures++;
+        } else {
+            printf("  OK: anneal legal, exact count, <= greedy\n");
+        }
+        free(res_g);
+        free(res_a);
+    }
+
     if (failures == 0) {
         printf("\nALL TESTS PASSED\n");
         return 0;

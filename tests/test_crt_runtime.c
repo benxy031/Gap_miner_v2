@@ -41,6 +41,39 @@ static double primorial_log2(size_t n) {
     return acc;
 }
 
+/* The GAP_HUNT yield model (covering_hunt_yield) must score exactly the
+   pattern the walker marks: with a 1-offset gap every uncovered odd t in
+   [1, window) contributes q, so Y/q must equal the template's survivors. */
+static int yield_matches_template(const struct crt_runtime *r) {
+    uint64_t res[MAX_PRIMES * 2], ps[MAX_PRIMES * 2];
+    if (r->n_primes > MAX_PRIMES * 2)
+        return 0;
+    double mert = 1.0;
+    size_t k = 0;
+    for (uint32_t i = 0; i < r->n_primes; i++) {
+        uint64_t p = r->primes[i];
+        if (r->offsets[i] % p == 0)
+            continue;   /* offset-0 rows are excluded by the runtime */
+        ps[k] = p;
+        res[k++] = (p - (r->offsets[i] % p)) % p;
+        mert *= (double)p / (double)(p - 1);
+    }
+    struct covering_yield_config yc;
+    memset(&yc, 0, sizeof(yc));
+    double m = 1e-7, y = 0.0;
+    yc.span_lo = 0;
+    yc.span_hi = (int64_t)r->window + 1;
+    yc.logn = 1e6;
+    yc.merits = &m;
+    yc.n_targets = 1;
+    if (covering_hunt_yield(ps, res, k, &yc, &y) != 0)
+        return 0;
+    double count = y / (mert / yc.logn);
+    printf("  yield model survivors=%.1f template survivors=%llu\n", count,
+           (unsigned long long)r->n_survivors);
+    return fabs(count - (double)r->n_survivors) < 0.5;
+}
+
 int main(int argc, char **argv) {
     gen_primes();
 
@@ -107,6 +140,13 @@ int main(int argc, char **argv) {
         }
         printf("mining window=%llu (needed_gap=%llu, merit 22)\n",
                (unsigned long long)scan_window, (unsigned long long)needed_gap);
+    }
+
+    if (!yield_matches_template(&rt)) {
+        printf("FAIL: yield model pattern != walker template\n");
+        failures++;
+    } else {
+        printf("OK: yield model scores the walker template\n");
     }
 
     /* The template survivors in [1, gap_target) must match n_candidates. */
@@ -234,6 +274,11 @@ int main(int argc, char **argv) {
                (unsigned long long)frt.gap_target,
                (unsigned long long)frt.window,
                (unsigned long long)frt.n_survivors);
+        if (!yield_matches_template(&frt)) {
+            printf("FAIL: yield model pattern != walker template for %s\n",
+                   argv[a]);
+            failures++;
+        }
         crt_runtime_free(&frt);
     }
 

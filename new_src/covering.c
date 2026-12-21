@@ -902,6 +902,7 @@ struct yld_state {
     int64_t *amax;     /* last valid start slot per target, -1 = none */
     double *w;
     double *y;
+    int exact;         /* targets are exact gap lengths (cfg->gaps) */
 };
 
 static void yld_free(struct yld_state *s) {
@@ -942,9 +943,16 @@ static double yld_eval(struct yld_state *s) {
             uint64_t end = (uint64_t)a + h;
             if (end >= ns)
                 end = ns - 1;
-            sum += s->powt[s->pre[end + 1] - s->pre[a + 1]];
+            if (s->exact) {
+                /* both fences prime: endpoint must be uncovered too */
+                if (s->cnt[end])
+                    continue;
+                sum += s->powt[s->pre[end] - s->pre[a + 1]];
+            } else {
+                sum += s->powt[s->pre[end + 1] - s->pre[a + 1]];
+            }
         }
-        s->y[t] = s->q * sum;
+        s->y[t] = (s->exact ? s->q * s->q : s->q) * sum;
         e -= s->w[t] * log(s->y[t] > 1e-300 ? s->y[t] : 1e-300);
     }
     return e;
@@ -955,8 +963,8 @@ static int yld_init(struct yld_state *s, const uint64_t *primes,
                     const struct covering_yield_config *cfg) {
     memset(s, 0, sizeof(*s));
     if (!primes || !residues || !cfg || n == 0 || n > 65535 ||
-        cfg->n_targets == 0 || !cfg->merits || cfg->logn <= 0.0 ||
-        cfg->span_hi <= cfg->span_lo + 2)
+        cfg->n_targets == 0 || (!cfg->merits && !cfg->gaps) ||
+        cfg->logn <= 0.0 || cfg->span_hi <= cfg->span_lo + 2)
         return -1;
     int have_two = 0;
     for (size_t i = 0; i < n; i++)
@@ -965,6 +973,7 @@ static int yld_init(struct yld_state *s, const uint64_t *primes,
     if (!have_two)
         return -1;
     s->n = n;
+    s->exact = cfg->gaps != NULL;
     s->t0 = cfg->span_lo + ((cfg->span_lo % 2 == 0) ? 1 : 0);
     s->span_hi = cfg->span_hi;
     s->ns = (uint32_t)((cfg->span_hi - s->t0 + 1) / 2);
@@ -999,8 +1008,21 @@ static int yld_init(struct yld_state *s, const uint64_t *primes,
     for (uint32_t k = 0; k <= s->ns; k++)
         s->powt[k] = pow(1.0 - s->q, (double)k);
     for (size_t t = 0; t < s->nt; t++) {
-        int64_t g = (int64_t)ceil(cfg->merits[t] * cfg->logn);
-        s->h[t] = (uint32_t)((g - 1) / 2);
+        int64_t g;
+        if (s->exact) {
+            uint64_t gg = cfg->gaps[t];
+            if (gg < 2) {
+                yld_free(s);
+                return -1;
+            }
+            if (gg & 1ULL)
+                gg++;
+            g = (int64_t)gg;
+            s->h[t] = (uint32_t)(g / 2);
+        } else {
+            g = (int64_t)ceil(cfg->merits[t] * cfg->logn);
+            s->h[t] = (uint32_t)((g - 1) / 2);
+        }
         /* start slot a qualifies iff t0 + 2a + g < span_hi */
         int64_t lim = cfg->span_hi - g - s->t0 - 1;
         s->amax[t] = lim < 0 ? -1 : lim / 2;

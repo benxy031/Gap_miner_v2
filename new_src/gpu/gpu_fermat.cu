@@ -30,6 +30,21 @@
 
 #define NL GPU_NLIMBS   /* shorthand for loop bounds */
 
+/* SOS Montgomery kernel (tools/gen-sos.py -> new_src/gpu/sos40_generated.cuh).
+   Unlike CGBN it needs no external headers, so it is part of every CUDA build
+   that is wide enough to hold its 40 limbs (AL=20, 1280 bits).  The kernel
+   itself lives in gpu_sos_mr.cu: its generated core makes ptxas take minutes,
+   so only that one translation unit pays for it. */
+#if (GPU_NLIMBS >= 20)
+#  define SOS_FERMAT_AVAILABLE 1
+extern "C" cudaError_t gp_sos_launch_fermat(const uint64_t *d_cands,
+                                            const uint64_t *d_cands_soa,
+                                            uint8_t *d_results,
+                                            uint32_t count,
+                                            int use_soa_layout,
+                                            cudaStream_t stream);
+#endif
+
 /* ═══════════════════════════════════════════════════════════════════
  *  Device helpers: 384-bit unsigned integer arithmetic
  * ═══════════════════════════════════════════════════════════════════ */
@@ -1372,11 +1387,13 @@ static __host__ __forceinline__ int cgbn_supports_al(int al)
 #endif
 }
 
-/* Measurement hook (documented in the README env table): GPU_MR_KERNEL=cios
-   selects the 32-bit CIOS single-thread-per-candidate MR kernel for the AL
-   values it has instantiations for.  Anything else (unset, "cgbn", typos)
-   keeps the CGBN/scalar default, so rollback is just unsetting the variable. */
-enum { GPU_MR_KERNEL_DEFAULT = 0, GPU_MR_KERNEL_CIOS = 1 };
+/* Measurement hook (documented in the README env table):
+   GPU_MR_KERNEL=cgbn forces the CGBN kernel, =cios the 32-bit CIOS
+   single-thread-per-candidate kernel, =sos the SOS kernel (Euler-Jacobi base 2)
+   at AL=20.  Unset keeps the production defaults, which is CGBN everywhere
+   except AL=20, where SOS is the default because it measures faster there. */
+enum { GPU_MR_KERNEL_DEFAULT = 0, GPU_MR_KERNEL_CIOS = 1,
+       GPU_MR_KERNEL_SOS = 2, GPU_MR_KERNEL_CGBN = 3 };
 
 static __host__ __forceinline__ int gpu_fermat_mr_kernel(void)
 {
@@ -1384,11 +1401,78 @@ static __host__ __forceinline__ int gpu_fermat_mr_kernel(void)
     if (cached >= 0) return cached;
     int v = GPU_MR_KERNEL_DEFAULT;
     const char *env = getenv("GPU_MR_KERNEL");
-    if (env && (env[0] == 'c' || env[0] == 'C') &&
-        (env[1] == 'i' || env[1] == 'I'))
-        v = GPU_MR_KERNEL_CIOS;
+    if (env && (env[0] == 'c' || env[0] == 'C')) {
+        if (env[1] == 'i' || env[1] == 'I') v = GPU_MR_KERNEL_CIOS;
+        else if (env[1] == 'g' || env[1] == 'G') v = GPU_MR_KERNEL_CGBN;
+    }
+    else if (env && (env[0] == 's' || env[0] == 'S'))
+        v = GPU_MR_KERNEL_SOS;
     cached = v;
     return v;
+}
+
+/* When AL=20 should run the SOS kernel instead of CGBN.
+
+   Both kernels quantise badly on a 46-SM card: each SM holds 5 CGBN blocks
+   of 32 candidates (a 7360-candidate wave) or 3 SOS blocks of 128 candidates
+   (a 5888-candidate block layer, 17664 per full wave), and a launch that is
+   just past a layer boundary spends a second, mostly empty layer on a few
+   SMs.  Measured on the RTX 3070, 2026-12-15, bin/bench_fermat 20 <batch> 15
+   (candidates/s, CGBN -> SOS):
+     4000   352k -> 342k  CGBN        5888   452k -> 489k  SOS
+     4400   434k -> 377k  CGBN        6000   383k -> 348k  CGBN
+     4500   316k -> 386k  SOS         7000   442k -> 404k  CGBN
+     5000   392k -> 427k  SOS         7360   465k -> 427k  CGBN
+     5500   430k -> 466k  SOS         7380   401k -> 426k  SOS
+                                      8000   431k -> 460k  SOS
+                                      11776  472k -> 661k  SOS
+                                      32000  478k -> 594k  SOS
+                                      160000 487k -> 660k SOS
+   So SOS wins when CGBN has just spilled past its 3-block layer while SOS
+   still fits its first (count in (4416, 5888]), and for every count above
+   CGBN's full 5-block wave (count > 7360).  Below 4416 CGBN still wins (its
+   blocks are shorter), and in (5888, 7360] CGBN's fuller occupancy wins; both
+   stay on CGBN.  An explicit GPU_MR_KERNEL=sos bypasses this and forces the
+   kernel at any batch. */
+static __host__ __forceinline__ int gpu_fermat_sos_preferred(uint32_t count)
+{
+    if (count > 7360u) return 1;
+    if (count > 4416u && count <= 5888u) return 1;
+    return 0;
+}
+
+/* Nonzero when AL=20 should run on the SOS kernel: explicitly requested, or
+   the production default.  Only an explicit "cgbn" turns it off, so the
+   rollback for the 1280-bit path is one environment variable. */
+static __host__ __forceinline__ int gpu_fermat_sos_selected(void)
+{
+    const int k = gpu_fermat_mr_kernel();
+    return k == GPU_MR_KERNEL_SOS || k == GPU_MR_KERNEL_DEFAULT;
+}
+
+/* An explicit GPU_MR_KERNEL=sos is a measurement override and skips the batch
+   gate; the default honours it so no caller regresses. */
+static __host__ __forceinline__ int gpu_fermat_sos_forced(void)
+{
+    return gpu_fermat_mr_kernel() == GPU_MR_KERNEL_SOS;
+}
+
+/* AL=20 (1280 bits) is the only width the vendored 40-limb SOS core covers.
+   Measured on the fused-mine geometry (one flight ~ 8 windows x ~1000
+   survivors = ~8000 candidates per submit), 2026-12-14, RTX 3070:
+   SOS 2.11 us/test against CGBN TPI=4 2.27 (+7.8%), and at a 32000 batch
+   1.72 against 2.02 (+17.8%); both 0 mismatches against GMP.  AL=12/16 stay
+   on CGBN: there the same core is 1.4-2.0x SLOWER, because at 24/32 limbs the
+   per-thread accumulator no longer amortises and CGBN's TPI=4 has more
+   threads in flight. */
+static __host__ __forceinline__ int sos_supports_al(int al)
+{
+#if defined(SOS_FERMAT_AVAILABLE)
+    return al == 20;
+#else
+    (void)al;
+    return 0;
+#endif
 }
 
 /* AL values with a cios_fermat_kernel instantiation (N32 = 2*AL limbs of
@@ -1466,6 +1550,32 @@ static cudaError_t launch_fermat(int al, cudaStream_t stream,
         }
         #undef CIOS_LAUNCH
     }
+    /* SOS kernel: the default at AL=20, where CGBN has no room left (a 40-limb
+       one-thread-per-candidate CIOS does not fit the register budget).  Only
+       for the batch bands where SOS wins; see gpu_fermat_sos_preferred(). */
+#if defined(SOS_FERMAT_AVAILABLE)
+    if (sos_supports_al(al) && gpu_fermat_sos_selected() &&
+        (gpu_fermat_sos_forced() || gpu_fermat_sos_preferred(count))) {
+        static int sos_logged = 0;
+        if (!__atomic_exchange_n(&sos_logged, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "GPU Fermat: SOS kernel active (AL=%d, %d-bit, "
+                            "40 x 32-bit limbs, Euler-Jacobi base 2, "
+                            "1 thread/candidate)\n", al, al * 64);
+        return gp_sos_launch_fermat(d_cands, d_cands_soa, d_results, count,
+                                    use_soa_layout, stream);
+    }
+    /* The gate above is silent by default: say once why AL=20 fell through to
+       CGBN, or the banner ("SOS-EJ ...") and the runtime line ("CGBN kernel
+       active") look like a contradiction. */
+    if (sos_supports_al(al) && gpu_fermat_sos_selected() &&
+        !gpu_fermat_sos_forced() && !gpu_fermat_sos_preferred(count)) {
+        static int sos_gate_logged = 0;
+        if (!__atomic_exchange_n(&sos_gate_logged, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "GPU Fermat: AL=%d batch %u is in a CGBN-favoured "
+                            "band -> CGBN (SOS is preferred above 7360 or in "
+                            "(4416,5888])\n", al, (unsigned)count);
+    }
+#endif
 #if defined(CGBN_FERMAT_AVAILABLE)
     /* CGBN dispatch for the instantiated AL values.
        Auto rule: TPI=8 for AL%4==0, TPI=4 for AL%2==0 (largest power-of-2 ≤ 8
@@ -2301,8 +2411,7 @@ int gpu_fermat_limbs_for_bits(uint32_t bits)
     const char *narrow_env = getenv("GPU_FERMAT_NARROW_WIDTHS");
     int narrow = !(narrow_env && narrow_env[0] == '0') &&
                  !gpu_fermat_no_cgbn() &&
-                 gpu_fermat_mr_kernel() == GPU_MR_KERNEL_DEFAULT;
-    /* AL=5/TPI=2 and AL=10/TPI=4 are unpadded. Other TPIs at these
+                 gpu_fermat_mr_kernel() != GPU_MR_KERNEL_CIOS;    /* AL=5/TPI=2 and AL=10/TPI=4 are unpadded. Other TPIs at these
        widths would change CGBN's Montgomery radix and are not valid here. */
     if (limbs <= 6) {
         if (limbs <= 2) limbs = 2;
@@ -2349,6 +2458,13 @@ int gpu_fermat_cgbn_supports_limbs(int limbs)
 const char *gpu_fermat_kernel_label(int limbs)
 {
     if (limbs < 1 || limbs > NL) return "";
+    if (sos_supports_al(limbs) && gpu_fermat_sos_selected()) {
+        static char sos_buf[128];
+        snprintf(sos_buf, sizeof(sos_buf),
+                 "SOS-EJ 32-bit (%d-bit, 40 x 32-bit limbs, 1 thread/cand; "
+                 "batch>7360 or (4416,5888] else CGBN)", limbs * 64);
+        return sos_buf;
+    }
     if (gpu_fermat_mr_kernel() == GPU_MR_KERNEL_CIOS && cios_supports_al(limbs)) {
         static char cios_buf[96];
         snprintf(cios_buf, sizeof(cios_buf),

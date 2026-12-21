@@ -1138,9 +1138,26 @@ gpu_sieve_modulo_event_euclid_u32(uint32_t p, uint32_t a,
 }
 
 /* Rows with a FIXED per-row slot decrement: mark every lattice node's row
-   bitmap, skipping whole no-event stretches with one Euclid search each
-   (sparse regime: p > window => at most one mark per row).  a = decrement
-   mod p, 0 < a < p < 2^32; rows are m = k*row_step. */
+   bitmap.  a = decrement mod p, 0 < a < p < 2^32; rows are m = k*row_step.
+
+   Two implementations that mark exactly the same slots:
+   - Direct walk when n_rows <= GPU_SIEVE_SPARSE_DIRECT_MAX: one decrement per
+     row.  At the miner's row-batch geometry (rows=64, so n_rows is 64 for an
+     even stride or 32 twice for an odd one) this is ~5 instructions per row
+     with no memory traffic.
+   - Euclid skip for larger n_rows (gap_hunt runs rows up to 256): jumps over
+     whole no-event stretches with one continued-fraction search each, which
+     still pays off there.
+
+   Why the split: the Euclid helper needs a 3 x 64-entry backtracking stack,
+   which ptxas puts in local memory (STACK:784 B per thread).  ncu on the
+   shift-998 miner shape (rows 64, W 20915, 1.74M primes, 2026-12-15) showed
+   that kernel doing 244 MB of local loads + 136 MB of local stores against
+   46 MB of global loads and 24 MB of atomics, 86.5M warp instructions and only
+   10/32 active threads per warp (warp divergence); every sparse prime paid a
+   Euclid descent even though at most 64 rows are ever walked. */
+#define GPU_SIEVE_SPARSE_DIRECT_MAX 64U
+
 template <bool SELECTED>
 __device__ static void gpu_sieve_rows_mark_sparse_lattice(
     uint64_t *row_bitmaps,
@@ -1154,6 +1171,31 @@ __device__ static void gpu_sieve_rows_mark_sparse_lattice(
     uint32_t row_start,
     uint64_t selected_rows)
 {
+    if (n_rows <= GPU_SIEVE_SPARSE_DIRECT_MAX) {
+        /* p > odd_interval_size and p < 2^32 here (the caller only takes this
+           branch in that regime), so pa, a and pos all fit in 32 bits.  Doing
+           the decrement in uint32 arithmetic instead of the uint64_t form cuts
+           the loop's instruction count roughly in half (ncu on the shift-998
+           shape: 51.4M warp instructions in the 64-bit form, 944 per warp for
+           64 rows); both forms mark the identical slots. */
+        const uint32_t p32 = (uint32_t)p;
+        const uint32_t a32 = (uint32_t)a;
+        const uint32_t w32 = (uint32_t)odd_interval_size;
+        uint32_t pos32 = (uint32_t)pos;
+        uint64_t *wb = row_bitmaps;
+        const size_t wb_step = (size_t)row_step * (size_t)bitmap_words;
+        for (uint32_t k = 0; k < n_rows; k++, wb += wb_step) {
+            if (pos32 < w32) {
+                if (!SELECTED ||
+                    (selected_rows & (1ULL << (row_start + k * row_step)))) {
+                    atomicOr((unsigned long long *)&wb[pos32 >> 6],
+                             (unsigned long long)(1ULL << (pos32 & 63U)));
+                }
+            }
+            pos32 = (pos32 >= a32) ? pos32 - a32 : pos32 - a32 + p32;
+        }
+        return;
+    }
     const uint32_t p32 = (uint32_t)p;
     const uint32_t a32 = (uint32_t)a;
     uint32_t k = 0;
@@ -1304,35 +1346,50 @@ __global__ static void gpu_sieve_rows_mark_dense_split_kernel(
     const uint64_t *pos0,
     const uint64_t *pair,
     const uint64_t *first_dec,
-    uint64_t n_small,
+    const uint64_t *inv_p,
+    uint32_t row_items,
     uint32_t row_count,
     uint32_t chunks,
     uint64_t chunk_slots,
     uint64_t selected_rows)
 {
-    uint64_t item = (uint64_t)blockIdx.x * (uint64_t)blockDim.x +
-                    (uint64_t)threadIdx.x;
-    uint64_t total = n_small * (uint64_t)row_count * (uint64_t)chunks;
-    if (item >= total) return;
-
-    uint32_t c = (uint32_t)(item % chunks);
-    uint64_t rest = item / chunks;
-    uint32_t m = (uint32_t)(rest % row_count);
-    uint64_t i = rest / row_count;
+    /* Grid: x over (prime, row) pairs, y over chunks.  Keeping the chunk in
+       blockIdx.y puts the same prime across a warp, so the per-prime
+       descriptors below are broadcast loads, and a power-of-two row_count
+       (rows = 64 in the production row batch) needs only a shift and a mask
+       instead of 64-bit item divisions.  See the prep-kernel comment for the
+       arithmetic; inv_p = floor((2^64-1)/p) replaces the 64-bit divisions
+       (ncu on the shift-998 shape: 30.4M warp instructions at 1024 slots,
+       ~308 per item, most of them in the divisions). */
+    uint64_t flat64 = (uint64_t)blockIdx.x * (uint64_t)blockDim.x +
+                      (uint64_t)threadIdx.x;
+    if (flat64 >= (uint64_t)row_items) return;
+    const uint32_t flat = (uint32_t)flat64;
+    uint32_t m, i;
+    if ((row_count & (row_count - 1U)) == 0U) {
+        const uint32_t sh = (uint32_t)__ffs((int)row_count) - 1U;
+        i = flat >> sh;
+        m = flat & (row_count - 1U);
+    } else {
+        m = flat % row_count;
+        i = flat / row_count;
+    }
     if (SELECTED && !(selected_rows & (1ULL << m))) return;
 
     uint64_t p = primes[i];
     if (p < 3U) return;
 
-    uint64_t begin = (uint64_t)c * chunk_slots;
+    uint64_t begin = (uint64_t)blockIdx.y * chunk_slots;
     if (begin >= odd_interval_size) return;
     uint64_t end = begin + chunk_slots;
     if (end > odd_interval_size) end = odd_interval_size;
 
-    /* Row m's lattice start: pos_m = pos0 - (m>>1)*pair - (m&1)*first_dec. */
-    uint64_t d = (((m >> 1) % p) * pair[i] + (uint64_t)(m & 1U) * first_dec[i])
-                 % p;
-    uint64_t r = pos0[i] % p;
+    /* Row m's lattice start: pos_m = pos0 - (m>>1)*pair - (m&1)*first_dec
+       (mod p).  pos0/pair/first_dec are written < p by the prep kernel. */
+    const uint64_t inv = inv_p[i];
+    uint64_t d = gpu_sieve_fast_mod((uint64_t)(m >> 1) * pair[i] +
+                                    (uint64_t)(m & 1U) * first_dec[i], p, inv);
+    uint64_t r = pos0[i];
     uint64_t rem = (r >= d) ? (r - d) : (r + p - d);
 
     /* First marked slot >= begin on this row's lattice. */
@@ -1340,11 +1397,10 @@ __global__ static void gpu_sieve_rows_mark_dense_split_kernel(
     if (begin <= rem) {
         first = rem;
     } else {
-        uint64_t off = begin - rem;
-        uint64_t k = (off + p - 1U) / p;
+        uint64_t k = gpu_sieve_ceil_div(begin - rem, p, inv);
         first = rem + k * p;
     }
-    if (first >= odd_interval_size) return;
+    if (first >= end) return;
 
     uint64_t *wb = row_bitmaps + (size_t)m * bitmap_words;
     for (uint64_t q = first; q < end; q += p) {
@@ -2756,25 +2812,32 @@ static int gpu_sieve_mark_rows_impl(gpu_sieve_ctx *ctx,
         uint64_t chunks = (odd_interval_size + slots - 1U) / slots;
         if (chunks < 1) chunks = 1;
         if (chunks > 1024U) chunks = 1024U;
-        uint64_t items = n_small * (uint64_t)row_count * chunks;
-        uint64_t iblocks = (items + 127U) / 128U;
-        if (iblocks > 0 && iblocks <= (uint64_t)UINT_MAX) {
+        /* One work item per (prime, row, chunk); the kernel indexes the
+           (prime, row) pair through a 32-bit thread index and the chunk
+           through blockIdx.y (grid.x = pair blocks, grid.y = chunks). */
+        uint64_t row_items = n_small * (uint64_t)row_count;
+        uint64_t iblocks = (row_items + 127U) / 128U;
+        if (row_items > 0 && row_items <= 0xFFFFFFFFULL &&
+            iblocks <= (uint64_t)UINT_MAX) {
+            dim3 grid((unsigned)iblocks, (unsigned)chunks, 1);
             if (early_ctx) {
                 gpu_sieve_rows_mark_dense_split_kernel<true>
-                    <<<(unsigned)iblocks, 128, 0, ctx->stream>>>(
+                    <<<grid, 128, 0, ctx->stream>>>(
                         ctx->d_row_bitmaps, (uint64_t)ctx->max_bitmap_words,
                         odd_interval_size, ctx->d_primes + first_prime,
                         ctx->d_mark_pos0, ctx->d_mark_pair,
-                        ctx->d_mark_firstdec, n_small, row_count,
-                        (uint32_t)chunks, slots, selected_rows);
+                        ctx->d_mark_firstdec, ctx->d_inv_p + first_prime,
+                        (uint32_t)row_items, row_count, (uint32_t)chunks,
+                        slots, selected_rows);
             } else {
                 gpu_sieve_rows_mark_dense_split_kernel<false>
-                    <<<(unsigned)iblocks, 128, 0, ctx->stream>>>(
+                    <<<grid, 128, 0, ctx->stream>>>(
                         ctx->d_row_bitmaps, (uint64_t)ctx->max_bitmap_words,
                         odd_interval_size, ctx->d_primes,
                         ctx->d_mark_pos0, ctx->d_mark_pair,
-                        ctx->d_mark_firstdec, n_small, row_count,
-                        (uint32_t)chunks, slots, UINT64_MAX);
+                        ctx->d_mark_firstdec, ctx->d_inv_p,
+                        (uint32_t)row_items, row_count, (uint32_t)chunks,
+                        slots, UINT64_MAX);
             }
         } else {
             n_small = 0;   /* fail closed: row walk covers the whole table */

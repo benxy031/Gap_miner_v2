@@ -75,8 +75,155 @@ static int cpu_mr_base2(const mpz_t n) {
     return ok;
 }
 
-static int run_gpu_fermat_correctness_test(void) {
-    printf("[TEST] GPU Fermat batch vs. CPU Fermat + GMP ground truth...\n");
+/* Exact Euler-Jacobi base 2: 2^((n-1)/2) mod n must equal the Jacobi symbol
+   (2|n), i.e. 1 for n = +-1 (mod 8) and n-1 for n = +-3 (mod 8).  This is the
+   verdict the SOS kernel produces; it cannot be compared against cpu_mr_base2
+   because it is strictly stronger - a number can pass base-2 Miller-Rabin and
+   still fail Euler-Jacobi, and the reverse never happens. */
+static int cpu_ej_base2(const mpz_t n) {
+    if (mpz_cmp_ui(n, 3) <= 0) return 0;
+    if (mpz_even_p(n)) return 0;
+    mpz_t e, y, base, j;
+    mpz_inits(e, y, base, j, NULL);
+    mpz_set_ui(base, 2);
+    mpz_sub_ui(e, n, 1);
+    mpz_tdiv_q_2exp(e, e, 1);
+    mpz_powm(y, base, e, n);
+    if (mpz_jacobi(base, n) > 0) mpz_set_ui(j, 1);
+    else mpz_sub_ui(j, n, 1);
+    const int ok = (mpz_cmp(y, j) == 0);
+    mpz_clears(e, y, base, j, NULL);
+    return ok;
+}
+
+/* AL=20 (1280 bits) is the width shifts ~832-1024 land on, and the only one the
+   vendored SOS core covers.  Its kernel is Euler-Jacobi, so it is checked
+   against cpu_ej_base2 above; the subset relation (Euler-Jacobi pass implies
+   base-2 Miller-Rabin pass) is asserted too, because that is what guarantees
+   the miner cannot lose a prime by moving to this kernel - the BPSW
+   confirmation downstream is unchanged and the MR survivors only shrink. */
+static int run_gpu_sos_kernel_test(void) {
+    const int AL = 20;
+    printf("[TEST] SOS kernel at AL=%d (Euler-Jacobi base 2)...\n", AL);
+#if GPU_NLIMBS < 20
+    printf("  SKIP: built with GPU_NLIMBS=%d\n", GPU_NLIMBS);
+    return 1;
+#else
+    const char *label = gpu_fermat_kernel_label(AL);
+    if (strncmp(label, "SOS", 3) != 0) {
+        printf("  SKIP: AL=%d runs on '%s' in this configuration\n", AL, label);
+        return 1;
+    }
+
+    /* Above the CGBN wave (batch > 7360), where launch_fermat prefers SOS:
+       below it the choice depends on the batch band
+       (gpu_fermat_sos_preferred()), and this test would silently measure CGBN.
+       8192 is comfortably inside the SOS band. */
+    enum { N = 8192 };
+    gpu_fermat_ctx *ctx = gpu_fermat_init(0, N);
+    if (!ctx) {
+        fprintf(stderr, "  SKIP: no CUDA device available\n");
+        return 1;
+    }
+    gpu_fermat_set_limbs(ctx, AL);
+
+    uint64_t *cands = (uint64_t *)calloc(N * (size_t)AL, sizeof(uint64_t));
+    uint8_t *results = (uint8_t *)calloc(N, 1);
+    if (!cands || !results) {
+        fprintf(stderr, "  FAIL: allocation\n");
+        gpu_fermat_destroy(ctx);
+        free(cands);
+        free(results);
+        return 0;
+    }
+
+    gmp_randstate_t rng;
+    gmp_randinit_mt(rng);
+    gmp_randseed_ui(rng, 0x5050u);
+
+    mpz_t n;
+    mpz_init(n);
+    for (int i = 0; i < N; i++) {
+        /* Four shapes, each of which has broken a Montgomery core at some
+           point: a random full-width odd, a real prime, the exact top-bit
+           shapes that stress the final subtraction (2^(b-1)+1, 2^b-1), and a
+           random number with the top limb only partly used. */
+        switch (i % 4) {
+        case 1:
+            mpz_urandomb(n, rng, AL * 64 - 1);
+            mpz_setbit(n, AL * 64 - 1);
+            mpz_setbit(n, 0);
+            mpz_nextprime(n, n);
+            break;
+        case 2:
+            if (i % 8 == 2) {
+                mpz_set_ui(n, 1);
+                mpz_mul_2exp(n, n, (unsigned long)(AL * 64 - 1));
+                mpz_add_ui(n, n, 1);
+            } else {
+                mpz_set_ui(n, 1);
+                mpz_mul_2exp(n, n, (unsigned long)AL * 64);
+                mpz_sub_ui(n, n, 1);
+            }
+            break;
+        case 3:
+            mpz_urandomb(n, rng, AL * 64 - 37);
+            mpz_setbit(n, 0);
+            break;
+        default:
+            mpz_urandomb(n, rng, AL * 64);
+            mpz_setbit(n, AL * 64 - 1);
+            mpz_setbit(n, 0);
+            break;
+        }
+        size_t written = 0;
+        mpz_export(cands + (size_t)i * (size_t)AL, &written, -1,
+                   sizeof(uint64_t), 0, 0, n);
+    }
+
+    if (gpu_fermat_test_batch(ctx, cands, results, N) < 0) {
+        fprintf(stderr, "  FAIL: batch submit\n");
+        mpz_clear(n);
+        gpu_fermat_destroy(ctx);
+        free(cands);
+        free(results);
+        return 0;
+    }
+
+    int ok = 1, bad_ej = 0, bad_subset = 0, primes = 0;
+    for (int i = 0; i < N; i++) {
+        mpz_import(n, (size_t)AL, -1, sizeof(uint64_t), 0, 0,
+                   cands + (size_t)i * (size_t)AL);
+        const int ej = cpu_ej_base2(n);
+        const int mr = cpu_mr_base2(n);
+        primes += ej;
+        if (results[i] != ej) {
+            if (bad_ej++ < 3)
+                fprintf(stderr, "  FAIL: SOS said %d, Euler-Jacobi %d at %d\n",
+                        results[i], ej, i);
+        }
+        if (ej && !mr) bad_subset++;
+    }
+    if (bad_ej) ok = 0;
+    if (bad_subset) {
+        fprintf(stderr, "  FAIL: %d candidates pass Euler-Jacobi but fail MR2 "
+                        "(impossible; the reference or the kernel is wrong)\n",
+                bad_subset);
+        ok = 0;
+    }
+    if (ok)
+        printf("  OK: %d candidates at %d limbs, %d Euler-Jacobi passes, "
+               "0 mismatches, subset of MR2 holds\n", (int)N, AL, primes);
+
+    mpz_clear(n);
+    free(cands);
+    free(results);
+    gpu_fermat_destroy(ctx);
+    return ok;
+#endif
+}
+
+static int run_gpu_fermat_correctness_test(void) {    printf("[TEST] GPU Fermat batch vs. CPU Fermat + GMP ground truth...\n");
 
     struct gpu_adapter *adapter = gpu_adapter_init(0);
     if (!adapter) {
@@ -850,6 +997,8 @@ int main(int argc, char **argv) {
     printf("========== GPU Fermat Kernel Tests ==========\n\n");
 
     int ok = run_width_and_adapter_test();
+    if (ok && !width_only)
+        ok = run_gpu_sos_kernel_test();
     if (ok && !width_only)
         ok = run_gpu_fermat_correctness_test();
     /* Reference FIRST, then the internal H2D-vs-device consistency check: the

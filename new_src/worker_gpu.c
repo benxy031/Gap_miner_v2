@@ -1728,8 +1728,18 @@ static int crt_gpu_batch_test(struct gpu_adapter *gpu, int limbs,
    needed.  Fail-closed: any CUDA error disables the fused path. */
 /* K-window MR batch accumulation (proposal #3): one flight = one accumulated
    MR batch of up to FUSED_MR_BATCH_MAX windows, submitted with ONE
-   gpu_fermat_submit_device call. */
-#define FUSED_MR_BATCH_MAX 8
+   gpu_fermat_submit_device call.
+
+   Cap RAISED 8 -> 64 on 2026-12-14 (default stays 8, so nothing changes unless
+   GPU_MR_BATCH is set).  The MR kernel is measurably faster per candidate when
+   the batch is large: at 768 bits (shift 509, AL=12, the shift 1987 of the last
+   2000 blocks ran at) the same CGBN TPI=4 kernel measures 0.597 us/candidate at
+   an 8000 batch and 0.524 us at 200000, i.e. +14% for free.  One flight is
+   ~8 windows x ~1000 survivors ~ 8000 candidates, so the default sits in the
+   slow end of that curve; GPU_MR_BATCH=32 or 64 moves it up.  Cost is pipeline
+   depth (more windows in flight = later collection), not memory: the flight
+   window array is MINING_JUMP2_BATCH_MAX (4096) entries whatever this cap is. */
+#define FUSED_MR_BATCH_MAX 64
 
 /* MINING_JUMP2 -- no-test chain (Horizon M19-style certificates) on the
    fused mining path: per-window backward-search chain driven host-side in
@@ -3551,8 +3561,22 @@ void *worker_thread_run_crt(void *arg) {
             if (mining_jump2 && gpu_limbs > 0) {
                 uint64_t mj2_oi = ((uint64_t)max_interval + 1U) >> 1;
                 uint64_t cap_est = gpu_sieve_cand_cap_estimate(mj2_oi);
-                uint64_t per_k = cap_est *
-                                 (2U * (uint64_t)gpu_limbs * 8U + 8U);
+                /* GPU_EXTRACT_CAND_CAP pins the sieve's initial per-window
+                   capacity; size the flight from it too, or a deliberately
+                   smaller cap would still be counted at the estimate here and
+                   K halved back (same rule as the hunt's fit). */
+                const char *cc_env = getenv("GPU_EXTRACT_CAND_CAP");
+                int cap_pinned_by_env = 0;
+                if (cc_env && cc_env[0]) {
+                    long cv = strtol(cc_env, NULL, 10);
+                    if (cv > 0 && (uint64_t)cv < cap_est) {
+                        cap_est = (uint64_t)cv;
+                        cap_pinned_by_env = 1;
+                    }
+                }
+                uint64_t per_slot =
+                    2U * (uint64_t)gpu_limbs * 8U + 8U;
+                uint64_t per_k = cap_est * per_slot;
                 size_t vfree = 0;
                 size_t reserve = (size_t)256U << 20;
                 if (per_k > 0 &&
@@ -3571,22 +3595,59 @@ void *worker_thread_run_crt(void *arg) {
                     if (peers < 1) peers = 1;
                     size_t avail = (vfree - reserve) / (size_t)peers;
                     int fit = mining_jump2_batch;
-                    while (fit > 256 && (uint64_t)fit > avail / per_k)
-                        fit /= 2;
-                    if (fit != mining_jump2_batch) {
+                    uint64_t cap_traded = 0;
+                    if ((uint64_t)fit > avail / per_k && !cap_pinned_by_env) {
+                        /* Trade per-window candidate capacity for K before
+                           halving K.  The estimate budgets an eighth of the
+                           DESIGN window's odd slots, while the measured
+                           survivor density is 917 per 19,433 odd slots at
+                           shift 998 (28M sieve, merit 20) and 1,130 per
+                           22,278 at live merit 23.3, and it is stable to
+                           +-0.3 per window over 380k windows.  A floor of
+                           odd_max/18 still holds ~1.2x the survivors a
+                           design-merit window would produce and ~2x the live
+                           one; it lets K=2048 fit the 4-worker share of an
+                           8 GB card at shift 998 (where the full estimate
+                           halves K to 512/1024, measured +30% for keeping K,
+                           and K=4096 at 2 workers is +8.8%). */
+                        uint64_t cap_floor = mj2_oi / 18U;
+                        if (cap_floor < 1024U) cap_floor = 1024U;
+                        uint64_t cap_fit =
+                            avail / ((uint64_t)fit * per_slot);
+                        if (cap_fit > cap_est) cap_fit = cap_est;
+                        if (cap_fit >= cap_floor) cap_traded = cap_fit;
+                    }
+                    if (cap_traded) {
+                        gpu_sieve_set_cand_cap(gpu_sieve, cap_traded);
                         fprintf(stderr,
-                                "[Worker %u] MINING_JUMP2_BATCH %d -> %d "
-                                "(candidate buffers need %.0f MiB at K=%d "
-                                "but only %.0f MiB is free); free VRAM or "
-                                "use a card with more memory for the larger "
-                                "batch\n",
-                                worker_id, mining_jump2_batch, fit,
-                                (double)(per_k *
+                                "[Worker %u] MINING_JUMP2_BATCH kept at %d: "
+                                "candidate capacity %llu -> %llu slots/window "
+                                "(candidate buffers %.0f MiB, %.0f MiB free)\n",
+                                worker_id, mining_jump2_batch,
+                                (unsigned long long)cap_est,
+                                (unsigned long long)cap_traded,
+                                (double)(cap_traded * per_slot *
                                          (uint64_t)mining_jump2_batch) /
                                     (1024.0 * 1024.0),
-                                mining_jump2_batch,
                                 (double)vfree / (1024.0 * 1024.0));
-                        mining_jump2_batch = fit;
+                    } else {
+                        while (fit > 256 && (uint64_t)fit > avail / per_k)
+                            fit /= 2;
+                        if (fit != mining_jump2_batch) {
+                            fprintf(stderr,
+                                    "[Worker %u] MINING_JUMP2_BATCH %d -> %d "
+                                    "(candidate buffers need %.0f MiB at K=%d "
+                                    "but only %.0f MiB is free); free VRAM or "
+                                    "use a card with more memory for the larger "
+                                    "batch\n",
+                                    worker_id, mining_jump2_batch, fit,
+                                    (double)(per_k *
+                                             (uint64_t)mining_jump2_batch) /
+                                        (1024.0 * 1024.0),
+                                    mining_jump2_batch,
+                                    (double)vfree / (1024.0 * 1024.0));
+                            mining_jump2_batch = fit;
+                        }
                     }
                 }
             }

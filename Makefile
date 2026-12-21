@@ -52,6 +52,7 @@ CFLAGS += -DWITH_CGBN_FERMAT
 endif
 
 GPU_OBJ = $(BUILD_DIR)/$(SRC_DIR)/gpu/gpu_fermat.o \
+		  $(BUILD_DIR)/$(SRC_DIR)/gpu/gpu_sos_mr.o \
 		  $(BUILD_DIR)/$(SRC_DIR)/gpu/gpu_sieve.o
 else
 GPU_OBJ =

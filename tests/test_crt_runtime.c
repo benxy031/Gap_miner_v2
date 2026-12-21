@@ -74,6 +74,78 @@ static int yield_matches_template(const struct crt_runtime *r) {
     return fabs(count - (double)r->n_survivors) < 0.5;
 }
 
+/* The exact-gap yield (covering_yield_config.gaps, the record objective) must
+   equal a direct pairwise sum over the cover's uncovered odd slots:
+       E(g) = q^2 * SUM_{a, a+g uncovered} (1-q)^(#uncovered strictly between)
+   Small synthetic geometry with a brute-force reference independent of
+   yld_eval. */
+static int yield_exact_matches_definition(void) {
+    static const uint64_t ps[4] = {2, 3, 5, 7};
+    static const uint64_t offs[4] = {1, 2, 4, 1};
+    uint64_t res[4];
+    for (int i = 0; i < 4; i++)
+        res[i] = (ps[i] - offs[i] % ps[i]) % ps[i];
+    struct covering_yield_config yc;
+    memset(&yc, 0, sizeof(yc));
+    yc.span_lo = -64;
+    yc.span_hi = 64;
+    yc.logn = 100.0;
+    uint64_t gaps[2] = {12, 20};
+    yc.gaps = gaps;
+    yc.n_targets = 2;
+    double y[2] = {0.0, 0.0};
+    if (covering_hunt_yield(ps, res, 4, &yc, y) != 0) {
+        printf("FAIL: exact-gap yield returned an error\n");
+        return 1;
+    }
+    int64_t t0 = yc.span_lo + ((yc.span_lo % 2 == 0) ? 1 : 0);
+    uint32_t ns = (uint32_t)((yc.span_hi - t0 + 1) / 2);
+    double mert = 1.0;
+    for (int i = 0; i < 4; i++)
+        mert *= (double)ps[i] / (double)(ps[i] - 1);
+    double q = mert / yc.logn;
+    int fail = 0;
+    for (int t = 0; t < 2; t++) {
+        uint32_t h = (uint32_t)(gaps[t] / 2);
+        double acc = 0.0;
+        for (uint32_t a = 0; a + h < ns; a++) {
+            int64_t ta = t0 + 2 * (int64_t)a;
+            int cov_a = 0, cov_b = 0;
+            for (int i = 1; i < 4; i++) {
+                uint64_t p = ps[i];
+                if ((ta - (int64_t)(offs[i] + 1)) % (int64_t)p == 0)
+                    cov_a = 1;
+                if ((ta + (int64_t)gaps[t] - (int64_t)(offs[i] + 1)) %
+                        (int64_t)p == 0)
+                    cov_b = 1;
+            }
+            if (cov_a || cov_b)
+                continue;
+            int between = 0;
+            for (uint32_t b = a + 1; b < a + h; b++) {
+                int64_t tx = t0 + 2 * (int64_t)b;
+                int cov = 0;
+                for (int i = 1; i < 4; i++)
+                    if ((tx - (int64_t)(offs[i] + 1)) % (int64_t)ps[i] == 0)
+                        cov = 1;
+                if (!cov)
+                    between++;
+            }
+            acc += q * q * pow(1.0 - q, (double)between);
+        }
+        double tol = 1e-12 * (acc > 0.0 ? acc : 1.0) + 1e-15;
+        if (fabs(acc - y[t]) > tol) {
+            printf("FAIL: exact yield g=%llu: model %.12e vs brute %.12e\n",
+                   (unsigned long long)gaps[t], y[t], acc);
+            fail = 1;
+        } else {
+            printf("OK: exact yield g=%llu matches brute force (%.6e)\n",
+                   (unsigned long long)gaps[t], y[t]);
+        }
+    }
+    return fail;
+}
+
 int main(int argc, char **argv) {
     gen_primes();
 
@@ -148,6 +220,8 @@ int main(int argc, char **argv) {
     } else {
         printf("OK: yield model scores the walker template\n");
     }
+
+    failures += yield_exact_matches_definition();
 
     /* The template survivors in [1, gap_target) must match n_candidates. */
     {

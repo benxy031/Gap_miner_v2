@@ -102,6 +102,11 @@ static void usage(const char *prog) {
         "                        comma-separated merits L, Y = the expected\n"
         "                        emitted gaps per window over the walker's\n"
         "                        scan (covering.h).  Hunt covers only\n"
+        "  --ctr-yield-gaps G    exact-gap record objective: anneal for\n"
+        "                        -SUM ln E(g) over comma-separated exact gap\n"
+        "                        lengths G (adders), E(g) = expected emitted\n"
+        "                        gaps of exactly g per window.  Use instead\n"
+        "                        of --ctr-yield-merits\n"
         "  --ctr-yield-min-merit M  walk report threshold that sizes the scan\n"
         "                        (default: the smallest yield merit)\n"
         "  --ctr-yield-moves N   proposals per yield round (default 200000;\n"
@@ -136,6 +141,8 @@ int main(int argc, char **argv) {
     unsigned long long ctr_seed = 0;
     double ymerits[16];
     size_t n_ymerits = 0;
+    uint64_t ygaps[16];
+    size_t n_ygaps = 0;
     double ymin = 0.0;
     unsigned long long ymoves = 200000ULL;
     const char *ctr_file = NULL;
@@ -159,6 +166,7 @@ int main(int argc, char **argv) {
         {"ctr-hunt-shift", required_argument, NULL, 'H'},
         {"ctr-seed",       required_argument, NULL, 'S'},
         {"ctr-yield-merits", required_argument, NULL, 'Y'},
+        {"ctr-yield-gaps", required_argument, NULL, 'G'},
         {"ctr-yield-min-merit", required_argument, NULL, 'y'},
         {"ctr-yield-moves", required_argument, NULL, 'Z'},
         {"ctr-file",       required_argument, NULL, 'o'},
@@ -167,7 +175,7 @@ int main(int argc, char **argv) {
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "Cp:m:b:s:eRLBd:f:i:r:AM:H:S:Y:y:Z:o:h", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "Cp:m:b:s:eRLBd:f:i:r:AM:H:S:Y:G:y:Z:o:h", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'C': break;
         case 'p':
@@ -205,6 +213,25 @@ int main(int argc, char **argv) {
                     tok++;
                 else if (*tok) {
                     fprintf(stderr, "error: bad --ctr-yield-merits list\n");
+                    return 1;
+                }
+            }
+            break;
+        }
+        case 'G': {
+            char *tok = optarg;
+            n_ygaps = 0;
+            while (*tok && n_ygaps < 16) {
+                unsigned long long v = strtoull(tok, &tok, 10);
+                if (v < 2) {
+                    fprintf(stderr, "error: bad --ctr-yield-gaps list\n");
+                    return 1;
+                }
+                ygaps[n_ygaps++] = (uint64_t)v;
+                if (*tok == ',')
+                    tok++;
+                else if (*tok) {
+                    fprintf(stderr, "error: bad --ctr-yield-gaps list\n");
                     return 1;
                 }
             }
@@ -337,17 +364,28 @@ int main(int argc, char **argv) {
             cand = covering_optimize_anneal(g_primes, (size_t)n, gap_size,
                                             residues, &acfg);
         }
-        if (cand != 0 && n_ymerits) {
+        if (cand != 0 && (n_ymerits || n_ygaps)) {
             struct covering_yield_config ycfg;
             memset(&ycfg, 0, sizeof(ycfg));
-            double mmin = ymerits[0];
-            for (size_t k = 1; k < n_ymerits; k++)
-                if (ymerits[k] < mmin)
-                    mmin = ymerits[k];
+            size_t n_yt = n_ymerits ? n_ymerits : n_ygaps;
+            double mmin;
+            if (n_ymerits) {
+                mmin = ymerits[0];
+                for (size_t k = 1; k < n_ymerits; k++)
+                    if (ymerits[k] < mmin)
+                        mmin = ymerits[k];
+            } else {
+                uint64_t gmin = ygaps[0];
+                for (size_t k = 1; k < n_ygaps; k++)
+                    if (ygaps[k] < gmin)
+                        gmin = ygaps[k];
+                mmin = (double)gmin / ((256.0 + (double)shift) * log(2.0));
+            }
             covering_hunt_geometry((uint32_t)shift, gap_size,
                                    ymin > 0.0 ? ymin : mmin, &ycfg);
-            ycfg.merits = ymerits;
-            ycfg.n_targets = n_ymerits;
+            ycfg.merits = n_ymerits ? ymerits : NULL;
+            ycfg.gaps = n_ygaps ? ygaps : NULL;
+            ycfg.n_targets = n_yt;
             ycfg.moves = (uint64_t)ymoves;
             ycfg.rounds = 12;
             ycfg.seed = seed * 0xD1B54A32D192ED03ULL + 7;
@@ -360,16 +398,25 @@ int main(int argc, char **argv) {
             }
             cand = covering_optimize_yield(g_primes, (size_t)n, gap_size,
                                            residues, &ycfg, y1);
-            for (size_t k = 0; k < n_ymerits; k++)
+            for (size_t k = 0; k < n_yt; k++)
                 obj -= log(y1[k]);
-            for (size_t k = 0; k < n_ymerits; k++)
-                fprintf(stderr, "n=%d yield m>=%.2f: %.4e -> %.4e gaps/window "
-                                "(x%.3f)\n", n, ymerits[k], y0[k], y1[k],
-                        y1[k] / y0[k]);
+            for (size_t k = 0; k < n_yt; k++) {
+                if (n_ygaps)
+                    fprintf(stderr,
+                            "n=%d yield gap %llu: %.4e -> %.4e gaps/window "
+                            "(x%.3f)\n", n,
+                            (unsigned long long)ygaps[k], y0[k], y1[k],
+                            y1[k] / y0[k]);
+                else
+                    fprintf(stderr,
+                            "n=%d yield m>=%.2f: %.4e -> %.4e gaps/window "
+                            "(x%.3f)\n", n, ymerits[k], y0[k], y1[k],
+                            y1[k] / y0[k]);
+            }
         }
         if (cand == 0)
             continue;
-        if (!n_ymerits)
+        if (!n_ymerits && !n_ygaps)
             obj = (double)cand;
 
         if (obj < best_obj) {

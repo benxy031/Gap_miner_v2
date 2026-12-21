@@ -464,9 +464,18 @@ int main(int argc, char **argv) {
         step_limbs[0] |= 1ULL;   /* odd row stride */
         uint64_t first_odd_offset = 0;
 
+        /* Barrett reciprocal table the production kernels expect:
+           inv_p[i] = floor((2^64-1)/p).  (This used to pass hprimes again as
+           inv_p; that was harmless until the dense-split kernel started
+           using inv_p for its row offset / ceil-div, after which a bogus
+           reciprocal silently changed the marks and the timing.) */
+        std::vector<uint64_t> h_inv(hprimes.size());
+        for (size_t i = 0; i < hprimes.size(); i++)
+            h_inv[i] = ~(uint64_t)0 / hprimes[i];
+
         int ok = gpu_sieve_mark_rows_from_base(
             ctx, W, first_odd_offset, base_limbs, step_limbs, 12, rows,
-            hprimes.data(), hprimes.data(), (size_t)primes_u64);
+            hprimes.data(), h_inv.data(), (size_t)primes_u64);
         CUDA_CHECK(cudaDeviceSynchronize());
         if (!ok) {
             printf("  (real API refused this geometry -- capacity check)\n");
@@ -479,7 +488,7 @@ int main(int argc, char **argv) {
             for (int i = 0; i < iters; i++) {
                 gpu_sieve_mark_rows_from_base(
                     ctx, W, first_odd_offset, base_limbs, step_limbs, 12, rows,
-                    hprimes.data(), hprimes.data(), (size_t)primes_u64);
+                    hprimes.data(), h_inv.data(), (size_t)primes_u64);
             }
             CUDA_CHECK(cudaEventRecord(e1));
             CUDA_CHECK(cudaEventSynchronize(e1));

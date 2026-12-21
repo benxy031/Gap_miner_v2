@@ -107,6 +107,14 @@ struct covering_yield_config {
     double logn;            /* ln of the walked numbers ((255+shift)*ln2 for
                                the default anchor 2^(255+shift)) */
     const double *merits;   /* target merits (gap >= ceil(m*logn)) */
+    /* Alternative targets: exact gap lengths in adders (even; odd rounded
+       up).  When gaps != NULL it replaces merits and Y_k is the expected
+       number of emitted gaps of EXACTLY that length per window:
+           E(g) = q^2 * SUM_{a, a+g uncovered} (1-q)^S(a, a+g)
+       (both fences prime, every uncovered offset strictly between composite).
+       This is the record objective: a world-record first occurrence needs
+       an exact length, not a threshold.  n_targets is the number of gaps. */
+    const uint64_t *gaps;
     const double *weights;  /* objective = -SUM w_k ln Y_k (NULL = all 1) */
     size_t n_targets;
     uint64_t moves;         /* proposals per round (0 = 2,000,000) */

@@ -430,7 +430,7 @@ void print_usage(const char *prog_name) {
     printf("                        work items; GPU_MARK_SPLIT=0 restores the\n");
     printf("                        per-prime walk and GPU_MARK_SPLIT_SLOTS=<n>\n");
     printf("                        sets the chunk size in odd slots\n");
-    printf("                        (default: 160, clamped 32..4096).\n");
+    printf("                        (default: 4096, clamped 32..4096).\n");
     printf("                        On the fused path the no-test chain is ON by\n");
     printf("                        default (MINING_JUMP2=0 restores the full scan;\n");
     printf("                        inert without FUSED_GPU=1).\n");
@@ -952,12 +952,18 @@ int main(int argc, char *argv[]) {
             }
             int limbs = gpu_fermat_limbs_for_bits(candidate_bits);
             const char *kernel = gpu_fermat_kernel_label(limbs);
+            /* CRT_ROW_SELECT needs a kernel that really covers the candidate
+               width.  The check used to spell that as "CGBN", which stopped
+               being the only wide kernel when the SOS kernel took over AL=20
+               (2026-12-14): the SOS core is a full 40-limb, 1280-bit instance,
+               so both families qualify. */
+            const int wide_kernel = strncmp(kernel, "CGBN ", 5) == 0 ||
+                                    strncmp(kernel, "SOS", 3) == 0;
             if (row_select_enabled &&
-                (candidate_bits > GPU_NLIMBS * 64U ||
-                 strncmp(kernel, "CGBN ", 5) != 0)) {
-                fprintf(stderr, "[Main] CRT_ROW_SELECT requires a CGBN kernel "
-                                "covering %u candidate bits; got %s\n",
-                        candidate_bits, kernel);
+                (candidate_bits > GPU_NLIMBS * 64U || !wide_kernel)) {
+                fprintf(stderr, "[Main] CRT_ROW_SELECT requires a wide GPU "
+                                "kernel (CGBN or SOS) covering %u candidate "
+                                "bits; got %s\n", candidate_bits, kernel);
                 crt_runtime_free(&crt_rt);
                 return 1;
             }

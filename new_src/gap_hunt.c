@@ -173,8 +173,15 @@ static int load_state(const char *path, uint64_t *k, mpz_t last_prime,
    with the candidate buffers right-sized (see GPU_EXTRACT_CAND_CAP): the same
    K=512 at shift998 now costs ~0.7 GB instead of ~7.4 GB, the walk runs at
    **1010 win/s vs 773 at K=128 (+30.7%, ABBA 40 s arms, dev 3070)** and it is no
-   longer refused by an 8 GB card at all.  K<=512 behaves exactly as before. */
-#define GAP_HUNT_BATCH_MAX 4096
+   longer refused by an 8 GB card at all.  K<=512 behaves exactly as before.
+   Raised 4096 -> 8192 on 2026-12-16 after measuring shift 1017 (y24_m30, m20,
+   2M sieve, ABBA 27 s arms): GAP_HUNT_BATCH=8192 GPU_EXTRACT_CAND_CAP=2048
+   4985 win/s (4967.8/5002.7) vs 4611 (4591.8/4630.0) at the default 4096 =
+   +8.1%, tests/window unchanged, a 60 s soak (311k windows) clean.  It needs
+   the per-window cap lowered (1345 survivors/window measured at 1017; default
+   cap 4096 x K=8192 = 10.7 GB does not fit an 8 GB card, 2048 x K=8192 = 5 GB
+   does); the VRAM fit below honours GPU_EXTRACT_CAND_CAP for that reason. */
+#define GAP_HUNT_BATCH_MAX 8192
 /* Default 512 (was 64; the ~4 ms per-LAUNCH floor of a chain round is amortized
    over the windows sharing it).  Doubling history: 32 -> 64 was +21% (shift1017
    559 -> 679 win/s) and +28% (shift507 1876 -> 2406 win/s); re-measured
@@ -2188,8 +2195,19 @@ int gap_hunt_run(const struct gap_hunt_config *cfg) {
        (was 512): measured on the dev 3070 at shift998 p128_covermax_m40,
        min-merit 20, ABBA 40 s arms: K=128 773 win/s -> K=512 971-1019 ->
        **K=1024 1025 win/s (+32.5%)**. */
+    uint64_t cap_est = gpu_sieve_cand_cap_estimate(odd_interval_size);
+    /* GPU_EXTRACT_CAND_CAP pins the sieve's initial per-window capacity; size
+       the flight (and the vram_est banner) from it too, or a deliberately
+       smaller cap would still be counted at the estimate here and the flight
+       halved. */
+    {
+        const char *cc_env = getenv("GPU_EXTRACT_CAND_CAP");
+        if (cc_env && cc_env[0]) {
+            long cv = strtol(cc_env, NULL, 10);
+            if (cv > 0 && (uint64_t)cv < cap_est) cap_est = (uint64_t)cv;
+        }
+    }
     if (gpu_limbs > 0) {
-        uint64_t cap_est = gpu_sieve_cand_cap_estimate(odd_interval_size);
         uint64_t per_k = cap_est * (2U * (uint64_t)gpu_limbs * 8U + 8U);
         size_t vfree = 0;
         size_t reserve = (size_t)256U << 20;
@@ -2429,8 +2447,7 @@ int gap_hunt_run(const struct gap_hunt_config *cfg) {
                count), not one slot per odd position.  The old formula here
                over-estimated by ~8x, which mattered operationally: it is what
                told the fleet not to stack a second walker. */
-            (unsigned long long)(2U *
-                                 gpu_sieve_cand_cap_estimate(odd_interval_size) *
+            (unsigned long long)(2U * cap_est *
                                  (uint64_t)g_batch *
                                  (uint64_t)gpu_fermat_get_limbs(fermat) * 8U /
                                  1000000U),
@@ -2495,7 +2512,11 @@ int gap_hunt_run(const struct gap_hunt_config *cfg) {
     static struct gh_batch A, B;
     gh_batch_init(&A);
     gh_batch_init(&B);
-    struct gh_ctx g;
+    /* STATIC for the same reason as A/B: gh_ctx carries
+       jump_gaps[GAP_HUNT_BATCH_MAX * GAP_HUNT_JUMP_CAP] (8.4 MB at
+       GAP_HUNT_BATCH_MAX=8192, 4.2 MB at 4096), which overflows the default
+       8 MB thread stack once the batch cap is raised. */
+    static struct gh_ctx g;
     memset(&g, 0, sizeof(g));
     g.sieve = gpu_sieve;
     g.fermat = fermat;

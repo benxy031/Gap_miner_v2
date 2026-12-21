@@ -100,8 +100,13 @@ Usage: bin/gen_crt --calc-ctr --ctr-primes N --ctr-file FILE [options]
                         merits L (Y = expected emitted gaps per window over
                         the walker's real scan, see "GAP_HUNT yield model"
                         below).  Default: off.  For hunt covers only
+  --ctr-yield-gaps G    exact-gap record objective: anneal for -SUM ln E(g)
+                        over comma-separated exact gap lengths G (adders),
+                        E(g) = expected emitted gaps of EXACTLY g per
+                        window.  Use instead of --ctr-yield-merits
   --ctr-yield-min-merit M  Walk report threshold that sizes the scan
-                        (default: the smallest yield merit)
+                        (default: the smallest yield merit, or the smallest
+                        gap for --ctr-yield-gaps)
   --ctr-yield-moves N   Proposals per yield round (default 200000; 12
                         rounds, each reheating from the best)
   --ctr-seed   N        RNG seed (default: time-based; set it for a
@@ -255,6 +260,20 @@ over the walker's real scan `[-back_limit, gap_target + 18*logbase)` (odd
 offsets, `S` = uncovered offsets strictly inside the gap).  The model
 reproduces the measured hunt yield to a few % from merit 10 to 20 on every
 cover checked (shifts 450/507/1017/1784) - see `docs/COVER_HUNT_YIELD.md`.
+
+`--ctr-yield-gaps` (2026-12-18) is the record objective: a world-record first
+occurrence needs an exact gap length, not a threshold.  The exact-gap rate is
+
+```
+E(g) = q^2 * SUM_{a, a+g uncovered} (1-q)^S(a, a+g)
+```
+
+(both fences prime, every uncovered offset strictly between composite), and
+the SA anneals `-SUM ln E(g)`.  `cover_max --yield-gaps g1,g2,...` evaluates
+the same objective for an existing file; `scripts/record_price.py` prices
+exact lengths and thresholds with quantiles and time (`docs/COVER_HUNT_YIELD.md`
+§10).  Record-weighted annealing from the shipped shift1017 cover moved the
+any-record rate by only +0.3-0.4% - the cover is on a plateau.
 
 The yield SA is only as good as its seed.  From scratch (`gen_crt
 --ctr-anneal --ctr-yield-merits`) it measured x2.15 the fleet cover's m16-m20

@@ -35,8 +35,13 @@
  *                          the walker's default scan geometry of this file
  *                          (--yield-min-merit M = the walk's report
  *                          threshold, default the smallest target merit).
- *   --optimize-yield       with --file and --yield-merits: anneal the
- *                          residues for -SUM ln Y_k instead of survivors.
+ *   --yield-gaps g,b,..    alternative exact-gap record objective: expected
+ *                          emitted gaps of EXACTLY length g per window
+ *                          (both fences prime; the record first-occurrence
+ *                          price).  Use instead of --yield-merits.
+ *   --optimize-yield       with --file and --yield-merits/--yield-gaps:
+ *                          anneal the residues for -SUM ln Y_k instead of
+ *                          survivors.
  *   --extend-to N          with --file: append the next primes until the
  *                          cover holds N (each placed on the class covering
  *                          the most survivors in [1, gap_target)) - seeds a
@@ -442,6 +447,8 @@ int main(int argc, char **argv) {
     double t_start = 0.0, t_end = 0.0;
     double ymerits[16];
     size_t n_ymerits = 0;
+    uint64_t ygaps[16];
+    size_t n_ygaps = 0;
     double ymin = 0.0;
     int optimize_yield = 0;
     unsigned long extend_to = 0;
@@ -474,6 +481,13 @@ int main(int argc, char **argv) {
             char *tok = argv[++i];
             while (tok && *tok && n_ymerits < 16) {
                 ymerits[n_ymerits++] = strtod(tok, &tok);
+                if (*tok == ',')
+                    tok++;
+            }
+        } else if (!strcmp(argv[i], "--yield-gaps") && i + 1 < argc) {
+            char *tok = argv[++i];
+            while (tok && *tok && n_ygaps < 16) {
+                ygaps[n_ygaps++] = strtoull(tok, &tok, 10);
                 if (*tok == ',')
                     tok++;
             }
@@ -593,21 +607,37 @@ int main(int argc, char **argv) {
                (unsigned long long)base, 100.0 * (1.0 - (double)base / denom));
     }
 
-    if (n_ymerits) {
+    if (n_ymerits && n_ygaps) {
+        fprintf(stderr, "give --yield-merits OR --yield-gaps, not both\n");
+        return 1;
+    }
+    if (n_ymerits || n_ygaps) {
         if (!file || !g_shift) {
-            fprintf(stderr, "--yield-merits needs --file (shift header)\n");
+            fprintf(stderr, "--yield-merits/--yield-gaps need --file "
+                            "(shift header)\n");
             return 1;
         }
         struct covering_yield_config yc;
         memset(&yc, 0, sizeof(yc));
-        double mmin = ymerits[0];
-        for (size_t k = 1; k < n_ymerits; k++)
-            if (ymerits[k] < mmin)
-                mmin = ymerits[k];
+        size_t n_yt = n_ymerits ? n_ymerits : n_ygaps;
+        double mmin;
+        if (n_ymerits) {
+            mmin = ymerits[0];
+            for (size_t k = 1; k < n_ymerits; k++)
+                if (ymerits[k] < mmin)
+                    mmin = ymerits[k];
+        } else {
+            uint64_t gmin = ygaps[0];
+            for (size_t k = 1; k < n_ygaps; k++)
+                if (ygaps[k] < gmin)
+                    gmin = ygaps[k];
+            mmin = (double)gmin / ((256.0 + (double)g_shift) * log(2.0));
+        }
         covering_hunt_geometry((uint32_t)g_shift, gap_target,
                                ymin > 0.0 ? ymin : mmin, &yc);
-        yc.merits = ymerits;
-        yc.n_targets = n_ymerits;
+        yc.merits = n_ymerits ? ymerits : NULL;
+        yc.gaps = n_ygaps ? ygaps : NULL;
+        yc.n_targets = n_yt;
         double y[16];
         if (covering_hunt_yield(primes, residues, n, &yc, y) != 0) {
             fprintf(stderr, "yield model needs a cover holding \"2 1\"\n");
@@ -615,9 +645,14 @@ int main(int argc, char **argv) {
         }
         printf("[cover_max] yield geometry: span [%lld, %lld) logn=%.4f\n",
                (long long)yc.span_lo, (long long)yc.span_hi, yc.logn);
-        for (size_t k = 0; k < n_ymerits; k++)
-            printf("[cover_max] yield m>=%.2f: %.4e gaps/window\n",
-                   ymerits[k], y[k]);
+        for (size_t k = 0; k < n_yt; k++) {
+            if (n_ygaps)
+                printf("[cover_max] yield gap %llu: %.4e gaps/window\n",
+                       (unsigned long long)ygaps[k], y[k]);
+            else
+                printf("[cover_max] yield m>=%.2f: %.4e gaps/window\n",
+                       ymerits[k], y[k]);
+        }
         if (!optimize_yield)
             return 0;
         signal(SIGALRM, on_alarm);
@@ -625,7 +660,7 @@ int main(int argc, char **argv) {
         uint64_t best_res[4096], trial[4096];
         memcpy(best_res, residues, n * sizeof(uint64_t));
         double best_obj = 0.0;
-        for (size_t k = 0; k < n_ymerits; k++)
+        for (size_t k = 0; k < n_yt; k++)
             best_obj -= log(y[k]);
         uint64_t start = (uint64_t)time(NULL);
         unsigned long calls = 0;
@@ -645,7 +680,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             double obj = 0.0;
-            for (size_t k = 0; k < n_ymerits; k++)
+            for (size_t k = 0; k < n_yt; k++)
                 obj -= log(y2[k]);
             if (obj < best_obj - 1e-12) {
                 best_obj = obj;
@@ -653,9 +688,15 @@ int main(int argc, char **argv) {
                 memcpy(best_res, trial, n * sizeof(uint64_t));
                 printf("[cover_max] yield call %lu: survivors=%llu",
                        calls, (unsigned long long)s);
-                for (size_t k = 0; k < n_ymerits; k++)
-                    printf("  m%.1f %.4e (x%.3f)", ymerits[k], y2[k],
-                           y2[k] / y[k]);
+                for (size_t k = 0; k < n_yt; k++) {
+                    if (n_ygaps)
+                        printf("  g%llu %.4e (x%.3f)",
+                               (unsigned long long)ygaps[k], y2[k],
+                               y2[k] / y[k]);
+                    else
+                        printf("  m%.1f %.4e (x%.3f)", ymerits[k], y2[k],
+                               y2[k] / y[k]);
+                }
                 printf("  (elapsed %llus)\n",
                        (unsigned long long)((uint64_t)time(NULL) - start));
                 fflush(stdout);

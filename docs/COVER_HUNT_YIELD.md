@@ -291,3 +291,173 @@ whose design merit is near the hunted depth (m30 here), retarget its header,
 
 Raw artefacts (seeds, logs, every intermediate cover):
 `data/cover_hunt_y24_20261209.tar.gz` (local, gitignored).
+
+## 10. Record pricing: the BEACON cost law applied to gap_hunt (2026-12-18)
+
+The BEACON cost surface (~/Git/beacon, `paper/story/03_law.md`,
+`08_pricing.md`) prices a record target before the hunt:
+
+```
+E(m, L) = m * sigma(u),   u = 1 + ln(m/2) / ln(L)
+sigma(u) ~ a (u-1) + b (u-1)^2,   a = 1.8169, b = -0.5587
+```
+
+with `L = ln N = (256+shift)*ln2` (gapminer's `logbase`).  `P(a window is a
+record) = exp(-E)`; windows-to-success is geometric: mean `exp(E)`, median
+`ln2*exp(E)`, 80% budget `2.32*median`, lucky quartile `0.415*median`.  The
+microscopic law behind it is the fence rate `dE/dm = e^gamma*omega(u)` with
+the Buchstab function omega.
+
+### 10.1 What transfers and what does not
+
+* **e^gamma is already exact in the yield model.**  `q = prod p/(p-1) / ln N`
+  (exact product over the cover primes, `yld_init`) is the same Mertens
+  factor as the BEACON beta.  No change.
+* **The Buchstab omega(u) shape does NOT apply to mono-CRT covers.**  Measured
+  with `scripts/cover_fence_rate.py` on `shift450_p90_ext_m30` (128 windows,
+  one translate per window, depth 2M, 126,760 surviving positions, 6,667
+  primes): observed prime rate 5.260% against Mertens at depth 5.289%
+  (obs/exp 0.995); shape test with fitted scale (logL): constant -26123.7,
+  Buchstab omega(u) -26163.2 (delta -39.6), inverse Buchstab -26150.5
+  (delta -26.9).  A primorial center's survivors are `j = s*q` channels whose
+  density follows omega(u); a mono-CRT cover's uncovered offsets are already
+  enumerated exactly in `S(a, a+g)`, each with the same Mertens prime
+  probability.  No omega weight is needed in `yld_eval`.
+* **The sigma(u) surface still matches the yield slope:** `d ln Y/dm`
+  measured 0.77-0.88 at m 23.7-33 on shifts 998/1017/1784 against
+  `dE/dm` 0.80-0.85 from the shelf fit (not the untruncated
+  `e^gamma*omega(u)` = 1.27-1.33 -- the difference is the channel-truncation
+  filling of the BEACON paper).  The absolute shelf prior `e^E` is within
+  30% of `1/Y` for the plain shift998 covermax file (ratio 0.69-0.79) and
+  3-7x more pessimistic than the yield-annealed hunt covers (0.14-0.38),
+  which is the value of the yield objective: Y sums over every possible gap
+  start in the ~60*lambda scan, while a BEACON window is one centred
+  candidate.
+
+### 10.2 `scripts/record_price.py`
+
+Exact price of a target before a run.  It reimplements `covering_hunt_yield`
+(for the default scan geometry) so it can price arbitrary thresholds and
+exact gap lengths (`E(g) = q^2 * SUM_{a, a+g uncovered} (1-q)^S`, both fences
+prime).  Validated against `cover_max --yield-merits` (identical values at
+shift 998) and `cover_max --yield-gaps` (identical to 4 digits).
+
+```sh
+python3 scripts/record_price.py --cover data/crt/hunt/shift1017_p150_y24_m30.txt \
+    --merit 24 --gap 21488,22926 --top 12 --any-record --win-s 4985
+```
+
+Quantiles from the per-window rate `r`: `P = 1-exp(-r)`, mean `1/P`, median
+`ln(0.5)/ln(1-P)`, 80% `ln(0.2)/ln(1-P)`, lucky quartile `ln(0.75)/ln(1-P)`.
+
+Current table (`data/prime_gap_merits.txt`, 2026-12-18), shipped hunt cover
+per shift, dev-3070 walk rates (`any record` = sum of exact gap rates over
+all 10,758 winnable lengths in the scan span):
+
+| cover | shift | win/s | any-record rate /win | median | mean |
+|---|---:|---:|---:|---:|---:|
+| `hunt/shift450_p90_ext_m30` | 450 | 12917 | 9.44e-9 | 1.58 h | 2.28 h |
+| `hunt/shift720_p119_y24_m30` | 720 | 4965 | 3.66e-8 | 1.06 h | 1.53 h |
+| `hunt/shift1017_p150_y24_m30` | 1017 | 4985 | 1.93e-7 | 12.0 min | 17.3 min |
+| `hunt/shift1784_p226_y24_m30` | 1784 | 685 | 4.62e-8 | 6.1 h | 8.8 h |
+
+(win/s: shift450 E clean arms 2026-12-09; 720 K=4096, 1017 K=8192+cap2048;
+1784 32M sieve.)  The shift1017 file is the cheapest record at the current
+table; 1784 fell because the frontier table is now dense there
+(P(record | candidate) 0.585% vs 4.74% at 1017, `winnability_map.py`).
+
+### 10.3 Exact-gap yield objective and the new-cover check
+
+`covering_yield_config.gaps` (2026-12-18) makes the exact-gap rate `E(g)` a
+target of the yield SA: `cover_max --yield-gaps g1,g2,...` (with
+`--optimize-yield`) and `gen_crt --ctr-yield-gaps ...` evaluate and anneal
+`-SUM ln E(g)` (identical to `scripts/record_price.py` to 4 digits; the
+`tests/test_crt_runtime` test checks `E(g)` against a brute-force pairwise
+sum).
+
+Does a record-targeted new cover pay?  Starting from
+`shift1017_p150_y24_m30`, 60-90 s anneals (dev CPU, two seeds) changed the
+any-record rate by <0.5%:
+
+| objective | any-record rate | change |
+|---|---:|---:|
+| baseline `shift1017_p150_y24_m30` | 1.9281e-7 | - |
+| `--yield-merits 27,28,29,30` | 1.9363e-7 | +0.4% |
+| `--yield-merits 26.5,27.5,28.5,29.5` | 1.9363e-7 | +0.4% |
+| `--yield-gaps 24024,23880,23442,23994,24570,23440,23934,23408` | 1.9331e-7 | +0.3% |
+
+The two merit runs converged to the same single prime move (839: 116 -> 667),
+i.e. the landscape around this cover is flat.
+
+The shipped cover is on a yield plateau (the targeted exact gaps rose 1-2% and
+the total kept its ~0.3-0.4%); no new cover is warranted.  `record_price.py`
+is the instrument to re-check when the table or the shift changes.
+
+## 11. Mining-cover yield anneal at shift 998, m40 (2026-12-22)
+
+The fleet was mining the shift-998 m40 cover (`shift998_p128_strong_m40.txt`,
+2191 survivors) for a merit-40+ gap. The yield model of §4 was applied to the
+mining cover itself (same 128 primes, same `gap_target 34769`, so the 8.08-bit
+primorial headroom and the mining file format are unchanged; the residues are
+annealed, nothing is extended).
+
+| file | survivors | Y16 | Y20 | Y24 | Y30 | Y35 | Y40 | Y45 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `shift998_p128_strong_m40.txt` (fleet) | 2191 | 3.0618e-4 | 1.6383e-5 | 7.8920e-7 | 6.6908e-9 | 1.0043e-10 | 1.2307e-12 | 1.2479e-14 |
+| `shift998_p128_yield_m40.txt` | **2181** | **3.4375e-4** | **1.9094e-5** | **9.4360e-7** | **8.1414e-9** | **1.2418e-10** | **1.5412e-12** | **1.5785e-14** |
+| ratio (new / fleet) | −0.46 % | x1.123 | x1.166 | x1.196 | x1.217 | x1.237 | **x1.252** | x1.265 |
+
+`Y_m` = `cover_max --file F --yield-merits m` = expected gaps >= m·lnN per
+window over the walker's span `[-4096, 50415)` (`yield-min-merit 24.7` gives
+the same span as 40: `gap_target + 18*logbase`). The new file also has fewer
+survivors (2181 vs 2191), so win/s should not regress. `bin/test_crt_runtime`
+on the new file: **ALL TESTS PASSED** (`survivors=5039`, MATCH).
+
+Command:
+
+```sh
+bin/cover_max --file data/crt/m23/shift998_p128_strong_m40.txt \
+    --yield-merits 35,40,45 --yield-min-merit 35 --optimize-yield \
+    --moves 200000 --seconds 300 --seed 1 \
+    --out data/crt/m23/shift998_p128_yield_m40.txt
+```
+
+Search evidence: four 300 s runs from strong_m40 (three with `--yield-merits 40`,
+one with `35,40,45`) reached Y40 x1.238 / x1.245 / x1.245 / x1.252; warm starts
+from the best file (three 360 s runs, seeds 11-13) found no further
+improvement (objective unchanged: 81.787427 for 35,40,45; 27.198473 for 40).
+The result is a local optimum of the yield annealer for these targets.
+
+Layer: **model prediction** (the model is absolute-calibrated to a few % at
+m10-m20 and conservative deeper; at m40 the ratio is not GPU-measured). The
+validated-depth rows (m16-m20, +12-17 %) are the trustworthy part of the
+comparison. No GPU A/B has been run; the fleet's measured baseline on
+`strong_m40` is 337 accepted blocks in 10.56 h at difficulty 23.73
+(~31.9 blocks/h, height 2585133 -> 2585472, 2026-12-22 06:00-16:37Z, best
+merit 29.9526). The file is staged in `data/crt/m23/` on dev and fleet; the
+fleet line was NOT restarted (still the user's call).
+
+### Outcome on the dev box (measured)
+
+The dev RTX 3070 was switched to `shift998_p128_yield_m40.txt` (2 workers,
+`--sieve-primes 24000000`, live submission) at 17:04Z on 2026-12-22. At
+17:28:46Z — 24 minutes in — it accepted block **2585504**:
+
+* gap **31836**, merit **36.632600882294**, 378 digits, shift 998
+  (`startprime` `268419817577765792510278629234433814990296633000908272802870273893521172816883915702496282…362369077600491903563080687723`);
+* **3rd highest merit** in the 2,585,858-block Gapcoin chain (only the 2017
+  gaps 41.9388 and 36.9292 are above it), the **best since 2017-10-19**, and
+  the best of 2026 (previous 35.6252, 2026-09-20);
+* a new **first-known-occurrence record at gap length 31836**: the live table
+  (`primegaps.cloudygo.com/merits.txt`, fetched 2026-12-23) has 27.1274
+  (RobSmith) → **+9.5052 = +35.0 %**;
+* `scripts/verify_gap_candidate.py` on the chain row: **PASS** (gap 31836,
+  merit 36.632600882294, all 15,917 odd intermediates composite, endpoints
+  probable prime, 64 rounds);
+* exported in `records_to_submit_01.txt` (generated 2026-12-23 03:51 UTC) and
+  not yet in the live table as of 2026-12-23 05:30 CET.
+
+Run totals on the new file, 17:04Z-04:13Z (11.2 h): 183 accepted, 2 rejected,
+2 stale; the 36.6326 block is the run's only merit >= 30. Layer: **exact
+facts** above; n=1 says nothing about the predicted +25 % m40 yield gain — it
+is consistent with it but is not a measurement of it.

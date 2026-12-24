@@ -454,10 +454,77 @@ The dev RTX 3070 was switched to `shift998_p128_yield_m40.txt` (2 workers,
 * `scripts/verify_gap_candidate.py` on the chain row: **PASS** (gap 31836,
   merit 36.632600882294, all 15,917 odd intermediates composite, endpoints
   probable prime, 64 rounds);
-* exported in `records_to_submit_01.txt` (generated 2026-12-23 03:51 UTC) and
-  not yet in the live table as of 2026-12-23 05:30 CET.
+* exported in `records_to_submit_01.txt` (generated 2026-12-23 03:51 UTC),
+  submitted as `Gapcoin` and verified/published later that morning: `merits.txt`
+  reads `31836 36.6326 Gapcoin` (worker `Verified! (0.4s)`).
 
 Run totals on the new file, 17:04Z-04:13Z (11.2 h): 183 accepted, 2 rejected,
 2 stale; the 36.6326 block is the run's only merit >= 30. Layer: **exact
 facts** above; n=1 says nothing about the predicted +25 % m40 yield gain — it
 is consistent with it but is not a measurement of it.
+
+### Fleet vs dev run with the two covers (snapshot 2026-12-23 08:30Z)
+
+Both runs mine shift 998, 128 primes, `gap_target 34769`,
+`--sieve-primes 24000000`, `FUSED_GPU=1 GPU_SIEVE=1 MINING_JUMP2=1
+MINING_JUMP2_BATCH=4096`, 2 workers per card and the same coinbase; they differ
+in the cover and in the hardware.
+
+| | dev | fleet (gap20) |
+|---|---:|---:|
+| GPU | 1x RTX 3070 8 GB | 2x RTX 3060 12 GB |
+| `--threads` | 2 | 4 (2 per card) |
+| cover | `shift998_p128_yield_m40.txt` | `shift998_p128_strong_m40.txt` |
+| survivors / coverage | 2181 / 93.7270 % | 2191 / 93.6982 % |
+| Y(24.26) per window | 7.718e-7 | 6.452e-7 (x1.196) |
+| Y(40) per window | 1.541e-12 | 1.231e-12 (x1.252) |
+| started (UTC) | 2026-12-22 17:03:40 | 2026-12-22 06:01:55 |
+| elapsed to snapshot | 15.44 h | 26.47 h |
+| accepted (whole run) | 234 | 596 |
+| rejected / stale | 3 / 2 | 6 / 20 |
+| accepted/h (whole run) | 15.15 | 22.51 |
+| accepted per GPU-h (whole run) | 15.15 | 11.26 |
+| mean template merit | 24.26 | 23.83 |
+| mean merit accepted | 25.530 | 25.139 |
+| best gap / merit | 31836 / 36.6326 | 28914 / 33.2706 |
+
+The whole-run rows are not comparable across the two runs: the network
+template merit rose from 23.15 to 24.45 over the 26.5 h and the accepted rate
+tracks it.  The fleet in its first 11.03 h (2026-12-22 06:02-17:04Z, template
+merit 23.53) accepted 352 blocks = 31.92/h = 15.96 per GPU-h, against 7.90 per
+GPU-h during the overlap.  In the common window 17:03:40-08:30Z (15.44 h,
+identical difficulty path, mean template merit 24.26):
+
+| | dev (1 GPU, yield) | fleet (2 GPUs, strong) |
+|---|---:|---:|
+| accepted | 234 | 244 |
+| accepted/h | 15.15 [13.33, 17.22] | 15.80 [13.94, 17.91] |
+| accepted per GPU-h | 15.15 | 7.90 |
+| mean merit / sd | 25.530 / 1.384 | 25.625 / 1.409 |
+| max merit | 36.6326 | 33.2706 |
+| accepted >= 30 | 2 | 5 |
+| mean excess over template +/- se | 1.269 +/- 0.092 | 1.366 +/- 0.088 |
+
+Per GPU the dev run accepted **1.92x** the fleet's rate (Poisson 95 % CI
+[1.60, 2.30]).  The yield model attributes x1.197 of that to the cover at the
+live threshold (x1.252 at m40): dividing it out leaves a hardware ratio of
+1.60 [1.34, 1.92] for one RTX 3070 against one RTX 3060, between the measured
+shift-720 2-worker ratio (6613 / 4483 = 1.48, README `--sieve-primes` and
+`--threads` rows) and the CUDA-core x clock ratio (5888*1905 / 3584*1897 =
+1.65).  Equivalently, model-implied effective windows are ~5586 win/s on the
+3070 and ~3486 win/s per 3060 (fleet 6972 total in the overlap).
+
+The merit shape carries no cover signal, as expected: model-expected mean
+excess at this threshold is 1.271 (strong) vs 1.278 (yield) per block; the
+conditional log-likelihood difference between the two covers on the dev merits
+is -0.12 (yield vs strong) and +0.16 on the fleet overlap merits (n=234/244),
+i.e. noise.  The covers differ in level, not in shape, and the level difference
+is confounded with the GPU here.  Layers: counts, merits and times are exact
+(both record logs); the per-window yield and the win/s split are model-based;
+the 1.48 hardware ratio is borrowed from shift 720 (different covers).
+
+Consequence (HYPOTHESIS, not yet a controlled measurement): the single RTX
+3070 on the yield cover matched the pair of RTX 3060s on the strong cover block
+for block over 15.4 h.  The clean test is to run `yield_m40` on one 3060 and
+`strong_m40` on the other (or switch the fleet to `yield_m40`) at the same
+difficulty; the model predicts about +20 % accepted blocks per GPU-hour.

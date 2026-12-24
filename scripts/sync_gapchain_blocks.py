@@ -28,12 +28,32 @@ def load_rpc_conf(path):
     return values
 
 
-def make_rpc(url, user, password):
-    auth = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Basic {auth}",
-    }
+def rpc_cookie_path(conf_path, conf):
+    cookie = conf.get("rpccookiefile")
+    if cookie:
+        path = Path(cookie).expanduser()
+        if not path.is_absolute():
+            path = conf_path.parent / path
+        return path
+    return conf_path.parent / ".cookie"
+
+
+def make_rpc(url, user, password, cookie_path=None):
+    fixed_auth = None
+    if user or password:
+        fixed_auth = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+
+    def current_auth():
+        if fixed_auth is not None:
+            return fixed_auth
+        if cookie_path is None:
+            raise RuntimeError("RPC auth: no rpcuser/rpcpassword in config and no cookie file")
+        try:
+            token = Path(cookie_path).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError(f"RPC auth: cannot read cookie file {cookie_path}: {exc}") from exc
+        return base64.b64encode(token.encode("utf-8")).decode("ascii")
+
     req_id = [0]
 
     def rpc(method, params=None):
@@ -48,6 +68,12 @@ def make_rpc(url, user, password):
                 "params": params,
             }
         ).encode("utf-8")
+        # The cookie is re-read on every call because the node regenerates it
+        # on restart; rpcuser/rpcpassword, when set, are fixed.
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Basic {current_auth()}",
+        }
         req = urllib.request.Request(url, data=body, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
@@ -372,9 +398,10 @@ def main():
     port = conf.get("rpcport", "31397")
     user = conf.get("rpcuser", "")
     password = conf.get("rpcpassword", "")
+    cookie_path = None if (user or password) else rpc_cookie_path(conf_path, conf)
     rpc_url = f"http://{host}:{port}/"
 
-    rpc = make_rpc(rpc_url, user, password)
+    rpc = make_rpc(rpc_url, user, password, cookie_path)
     conn = connect_db(args.db)
     ensure_schema(conn)
 
@@ -401,11 +428,13 @@ def main():
 
     if start > end:
         print("No new heights to sync")
-        return 0
-
-    print(f"Syncing heights {start}..{end} (tip={tip})")
-    sync_range(conn, rpc, start, end, primesps_mode=args.primesps_mode,
-               recalibrate_every=args.recalibrate_every, payout=not args.no_payout)
+        if not args.watch:
+            return 0
+        end = tip
+    else:
+        print(f"Syncing heights {start}..{end} (tip={tip})")
+        sync_range(conn, rpc, start, end, primesps_mode=args.primesps_mode,
+                   recalibrate_every=args.recalibrate_every, payout=not args.no_payout)
 
     if args.watch:
         print("Watching for new blocks...")

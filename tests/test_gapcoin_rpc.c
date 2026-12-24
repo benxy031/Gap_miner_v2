@@ -209,6 +209,30 @@ static int test_rpc_build_submission(void) {
     printf("  ✓ PASS: Submission hex (%zu chars) starts with the exact GBT header prefix\n",
            hex_len);
 
+    /* A template that includes a witness transaction must carry the node's
+       BIP141 witness commitment in the coinbase; without it submitblock
+       rejects the block (bad-txnmrklroot / unexpected-witness, 2026-12-24). */
+    int has_witness_tx = 0;
+    for (size_t i = 0; i < tmpl->transaction_count; i++) {
+        const char *data =
+            tmpl->transaction_data ? tmpl->transaction_data[i] : NULL;
+        /* 4-byte version + marker 00 + flag 01 in the raw serialization */
+        if (data && strlen(data) >= 12 && strncmp(data + 8, "0001", 4) == 0) {
+            has_witness_tx = 1;
+        }
+    }
+    if (has_witness_tx) {
+        if (!tmpl->default_witness_commitment ||
+            !strstr(block_hex, tmpl->default_witness_commitment)) {
+            printf("  ✗ FAIL: witness template block lacks the default_witness_commitment\n");
+            free(block_hex);
+            block_template_free(tmpl);
+            gapcoin_rpc_free(rpc);
+            return 0;
+        }
+        printf("  ✓ PASS: witness template block includes the witness commitment\n");
+    }
+
     free(block_hex);
     block_template_free(tmpl);
     gapcoin_rpc_free(rpc);

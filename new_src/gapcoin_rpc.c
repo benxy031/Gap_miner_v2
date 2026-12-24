@@ -355,6 +355,19 @@ struct block_template *gapcoin_rpc_get_block_template(struct gapcoin_rpc *rpc) {
         strcpy(tmpl->coinbaseaux, coinbase_flags);
     }
 
+    const char *witness_commitment =
+        json_string_value(json_object_get(result, "default_witness_commitment"));
+    if (witness_commitment) {
+        tmpl->default_witness_commitment =
+            (char *)malloc(strlen(witness_commitment) + 1);
+        if (!tmpl->default_witness_commitment) {
+            block_template_free(tmpl);
+            json_decref(result);
+            return NULL;
+        }
+        strcpy(tmpl->default_witness_commitment, witness_commitment);
+    }
+
     json_t *transactions = json_object_get(result, "transactions");
     if (transactions && json_is_array(transactions)) {
         tmpl->transaction_count = json_array_size(transactions);
@@ -554,6 +567,7 @@ void block_template_free(struct block_template *tmpl) {
     free(tmpl->bits);
     free(tmpl->longpollid);
     free(tmpl->coinbaseaux);
+    free(tmpl->default_witness_commitment);
     for (size_t index = 0; index < tmpl->transaction_count; index++) {
         if (tmpl->transaction_hashes) free(tmpl->transaction_hashes[index]);
         if (tmpl->transaction_data) free(tmpl->transaction_data[index]);

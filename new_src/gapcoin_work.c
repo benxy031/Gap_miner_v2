@@ -101,11 +101,156 @@ static void bytes_to_hex(const uint8_t *data, size_t len, char *out_hex) {
     out_hex[len * 2U] = '\0';
 }
 
-/* Raw coinbase tx bytes (caller frees); reused for both hashing and final
-   block serialization so the merkle root always matches the submitted tx. */
-static uint8_t *build_coinbase_tx(const struct block_template *tmpl,
-                                  const char *payout_script_hex,
-                                  size_t *out_len) {
+/* Compute the txids (no witness) and wtxids (with witness) of all template
+   transactions. The block merkle root hashes txids; the BIP141 witness
+   commitment hashes wtxids. getblocktemplate gives both for every
+   transaction ("txid" and "data"); a transaction has witness data exactly
+   when SHA256d(data) differs from its txid. The witness commitment is
+   cross-checked against the template's default_witness_commitment, so a
+   misclassification fails loudly instead of submitting an invalid block. */
+static int template_tx_hashes(const struct block_template *tmpl,
+                              uint8_t **out_txids, uint8_t **out_wtxids,
+                              int *out_has_witness) {
+    size_t count = tmpl->transaction_count;
+    uint8_t *txids = NULL;
+    uint8_t *wtxids = NULL;
+    int has_witness = 0;
+
+    if (count > 0) {
+        txids = calloc(count, 32U);
+        wtxids = calloc(count, 32U);
+        if (!txids || !wtxids) {
+            free(txids);
+            free(wtxids);
+            return -1;
+        }
+    }
+
+    for (size_t index = 0; index < count; index++) {
+        const char *hex = tmpl->transaction_data ? tmpl->transaction_data[index] : NULL;
+        if (!hex || hex[0] == '\0' || strlen(hex) % 2U != 0) {
+            fprintf(stderr,
+                    "[gapcoin_work] template tx %zu/%zu has invalid hex data\n",
+                    index + 1U, count);
+            free(txids);
+            free(wtxids);
+            return -1;
+        }
+        size_t tx_len = strlen(hex) / 2U;
+        uint8_t *raw = malloc(tx_len);
+        if (!raw || decode_hex(hex, raw, tx_len, 0) != 0) {
+            fprintf(stderr,
+                    "[gapcoin_work] template tx %zu/%zu cannot be decoded "
+                    "(%zu bytes)\n",
+                    index + 1U, count, tx_len);
+            free(raw);
+            free(txids);
+            free(wtxids);
+            return -1;
+        }
+        uint8_t raw_hash[32];
+        double_sha256(raw, tx_len, raw_hash);
+        free(raw);
+        memcpy(wtxids + index * 32U, raw_hash, 32U);
+
+        if (tmpl->transaction_hashes && tmpl->transaction_hashes[index]) {
+            if (decode_hex(tmpl->transaction_hashes[index],
+                           txids + index * 32U, 32U, 1) != 0) {
+                fprintf(stderr,
+                        "[gapcoin_work] template tx %zu/%zu has an invalid "
+                        "txid string\n",
+                        index + 1U, count);
+                free(txids);
+                free(wtxids);
+                return -1;
+            }
+            if (memcmp(txids + index * 32U, raw_hash, 32U) != 0) {
+                has_witness = 1; /* txid (no witness) != hash of data (wtxid) */
+            }
+        } else {
+            /* No txid supplied (not a getblocktemplate response): treat the
+               data hash as the txid, preserving the pre-witness behaviour. */
+            memcpy(txids + index * 32U, raw_hash, 32U);
+        }
+    }
+
+    *out_txids = txids;
+    *out_wtxids = wtxids;
+    *out_has_witness = has_witness;
+    return 0;
+}
+
+/* In-place merkle tree over count >= 1 32-byte leaves (odd tails duplicate). */
+static void merkle_root_in_place(uint8_t *hashes, size_t count,
+                                 uint8_t root[32]) {
+    while (count > 1U) {
+        for (size_t index = 0; index < count; index += 2U) {
+            size_t right = index + 1U < count ? index + 1U : index;
+            uint8_t pair[64];
+            memcpy(pair, hashes + index * 32U, 32U);
+            memcpy(pair + 32U, hashes + right * 32U, 32U);
+            double_sha256(pair, sizeof(pair), hashes + (index / 2U) * 32U);
+        }
+        count = (count + 1U) / 2U;
+    }
+    memcpy(root, hashes, 32U);
+}
+
+/* BIP141 witness commitment scriptPubKey:
+   OP_RETURN <0x24> aa21a9ed SHA256d(witness_merkle_root || reserved).
+   Leaf 0 of the witness tree is a zero hash for the coinbase; the reserved
+   value in the coinbase witness stack is 32 zero bytes. */
+static int build_witness_commitment(const struct block_template *tmpl,
+                                    const uint8_t *wtxids,
+                                    uint8_t out_script[38]) {
+    size_t leaf_count = tmpl->transaction_count + 1U;
+    uint8_t *leaves = calloc(leaf_count, 32U);
+    if (!leaves) return -1;
+    if (tmpl->transaction_count > 0) {
+        memcpy(leaves + 32U, wtxids, tmpl->transaction_count * 32U);
+    }
+    uint8_t root[32];
+    merkle_root_in_place(leaves, leaf_count, root);
+    free(leaves);
+
+    uint8_t preimage[64];
+    memcpy(preimage, root, 32U);
+    memset(preimage + 32U, 0, 32U);
+    uint8_t commitment[32];
+    double_sha256(preimage, sizeof(preimage), commitment);
+
+    static const uint8_t prefix[6] = {0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed};
+    memcpy(out_script, prefix, sizeof(prefix));
+    memcpy(out_script + 6U, commitment, 32U);
+
+    if (tmpl->default_witness_commitment) {
+        uint8_t expected[38];
+        if (decode_hex(tmpl->default_witness_commitment, expected,
+                       sizeof(expected), 0) != 0 ||
+            memcmp(expected, out_script, sizeof(expected)) != 0) {
+            char computed_hex[77];
+            bytes_to_hex(out_script, 38U, computed_hex);
+            fprintf(stderr,
+                    "[gapcoin_work] witness commitment mismatch: computed %s "
+                    "but template default_witness_commitment is %s\n",
+                    computed_hex, tmpl->default_witness_commitment);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Serialize the coinbase transaction. with_witness adds the zero-value
+   witness commitment output and the 32-byte zero reserved value in the
+   coinbase witness stack. The TX_NO_WITNESS form (txid_ser) is returned
+   separately because the block merkle root hashes that form, while the block
+   body carries the witness serialization (block_ser). Both are allocated. */
+static int build_coinbase_tx(const struct block_template *tmpl,
+                             const char *payout_script_hex,
+                             int with_witness,
+                             const uint8_t commitment_script[38],
+                             uint8_t **out_txid_ser, size_t *out_txid_len,
+                             uint8_t **out_block_ser, size_t *out_block_len) {
     uint8_t script[128];
     uint8_t height[5];
     size_t script_size = 0;
@@ -122,12 +267,12 @@ static uint8_t *build_coinbase_tx(const struct block_template *tmpl,
             script_size + flags_size > sizeof(script) ||
             decode_hex(tmpl->coinbaseaux, script + script_size,
                        flags_size, 0) != 0) {
-            return NULL;
+            return -1;
         }
         script_size += flags_size;
     }
 
-    if (script_size < 2 || script_size > 100) return NULL;
+    if (script_size < 2 || script_size > 100) return -1;
 
     uint8_t payout[512];
     size_t payout_size;
@@ -137,102 +282,135 @@ static uint8_t *build_coinbase_tx(const struct block_template *tmpl,
         if (hex_len % 2U != 0 || payout_size == 0 ||
             payout_size > sizeof(payout) ||
             decode_hex(payout_script_hex, payout, payout_size, 0) != 0) {
-            return NULL;
+            return -1;
         }
     } else {
         payout[0] = 0x51; /* OP_TRUE anyone-can-spend placeholder. */
         payout_size = 1;
     }
+    if (with_witness && !commitment_script) return -1;
 
-    uint8_t *transaction = malloc(256U + script_size + payout_size);
-    if (!transaction) return NULL;
-    size_t transaction_size = 0;
+    size_t capacity = 1024U + script_size + payout_size;
+    uint8_t *txid_ser = malloc(capacity);
+    if (!txid_ser) return -1;
+    size_t size = 0;
 
-    write_le32(transaction + transaction_size, 1);
-    transaction_size += 4;
-    transaction[transaction_size++] = 1; /* One coinbase input. */
-    memset(transaction + transaction_size, 0, 32);
-    transaction_size += 32;
-    write_le32(transaction + transaction_size, UINT32_MAX);
-    transaction_size += 4;
-    transaction[transaction_size++] = (uint8_t)script_size;
-    memcpy(transaction + transaction_size, script, script_size);
-    transaction_size += script_size;
-    write_le32(transaction + transaction_size, UINT32_MAX);
-    transaction_size += 4;
-    transaction[transaction_size++] = 1; /* One payout output. */
-    write_le64(transaction + transaction_size, tmpl->coinbasevalue);
-    transaction_size += 8;
-    transaction_size += write_compact_size(transaction + transaction_size,
-                                           (uint64_t)payout_size);
-    memcpy(transaction + transaction_size, payout, payout_size);
-    transaction_size += payout_size;
-    write_le32(transaction + transaction_size, 0);
-    transaction_size += 4;
+    write_le32(txid_ser + size, 1);
+    size += 4;
+    txid_ser[size++] = 1; /* One coinbase input. */
+    memset(txid_ser + size, 0, 32);
+    size += 32;
+    write_le32(txid_ser + size, UINT32_MAX);
+    size += 4;
+    txid_ser[size++] = (uint8_t)script_size;
+    memcpy(txid_ser + size, script, script_size);
+    size += script_size;
+    write_le32(txid_ser + size, UINT32_MAX);
+    size += 4;
+    txid_ser[size++] = with_witness ? 2 : 1; /* payout [+ witness commitment] */
+    write_le64(txid_ser + size, tmpl->coinbasevalue);
+    size += 8;
+    size += write_compact_size(txid_ser + size, (uint64_t)payout_size);
+    memcpy(txid_ser + size, payout, payout_size);
+    size += payout_size;
+    if (with_witness) {
+        write_le64(txid_ser + size, 0);
+        size += 8;
+        size += write_compact_size(txid_ser + size, 38U);
+        memcpy(txid_ser + size, commitment_script, 38U);
+        size += 38U;
+    }
+    write_le32(txid_ser + size, 0);
+    size += 4;
 
-    *out_len = transaction_size;
-    return transaction;
-}
+    uint8_t *block_ser = NULL;
+    size_t block_size = 0;
+    if (with_witness) {
+        /* version(4) + marker/flag(2) + vin..vout + witness stack + locktime(4) */
+        block_size = size + 36U;
+        block_ser = malloc(block_size);
+        if (!block_ser) {
+            free(txid_ser);
+            return -1;
+        }
+        memcpy(block_ser, txid_ser, 4U);
+        block_ser[4] = 0x00;
+        block_ser[5] = 0x01;
+        size_t body_len = size - 8U; /* without version and locktime */
+        memcpy(block_ser + 6U, txid_ser + 4U, body_len);
+        size_t pos = 6U + body_len;
+        block_ser[pos++] = 0x01; /* one witness stack item */
+        block_ser[pos++] = 0x20; /* 32 bytes */
+        memset(block_ser + pos, 0, 32U);
+        pos += 32U;
+        memcpy(block_ser + pos, txid_ser + size - 4U, 4U);
+        pos += 4U;
+    } else {
+        block_size = size;
+        block_ser = malloc(block_size);
+        if (!block_ser) {
+            free(txid_ser);
+            return -1;
+        }
+        memcpy(block_ser, txid_ser, block_size);
+    }
 
-static int build_coinbase_hash(const struct block_template *tmpl,
-                               uint8_t hash[32]) {
-    size_t tx_len = 0;
-    uint8_t *tx = build_coinbase_tx(tmpl, g_payout_script_hex, &tx_len);
-    if (!tx) return -1;
-    double_sha256(tx, tx_len, hash);
-    free(tx);
+    *out_txid_ser = txid_ser;
+    *out_txid_len = size;
+    *out_block_ser = block_ser;
+    *out_block_len = block_size;
     return 0;
 }
 
 static int build_merkle_root(const struct block_template *tmpl,
                              uint8_t merkle_root[32]) {
-    size_t hash_count = tmpl->transaction_count + 1U;
-    uint8_t *hashes = calloc(hash_count, 32);
-    if (!hashes) return -1;
-
-    if (build_coinbase_hash(tmpl, hashes) != 0) {
-        free(hashes);
+    uint8_t *txids = NULL;
+    uint8_t *wtxids = NULL;
+    int has_witness = 0;
+    uint8_t commitment[38];
+    if (template_tx_hashes(tmpl, &txids, &wtxids, &has_witness) != 0) {
+        return -1;
+    }
+    if (has_witness && build_witness_commitment(tmpl, wtxids, commitment) != 0) {
+        free(txids);
+        free(wtxids);
         return -1;
     }
 
-    for (size_t index = 0; index < tmpl->transaction_count; index++) {
-           /* Compute double-SHA256 from raw transaction data (not pre-computed txid) */
-           const char *tx_hex = tmpl->transaction_data[index];
-           if (!tx_hex || strlen(tx_hex) == 0 || strlen(tx_hex) % 2 != 0) {
-               fprintf(stderr, "[build_merkle_root] TX[%zu] has invalid hex data\n", index);
-               free(hashes);
-               return -1;
-           }
-           size_t tx_len = strlen(tx_hex) / 2;
-           uint8_t *tx_bytes = malloc(tx_len);
-           if (!tx_bytes) {
-               free(hashes);
-               return -1;
-           }
-           if (decode_hex(tx_hex, tx_bytes, tx_len, 0) != 0) {
-               fprintf(stderr, "[build_merkle_root] Failed to decode TX[%zu] hex\n", index);
-               free(tx_bytes);
-               free(hashes);
-               return -1;
-           }
-           double_sha256(tx_bytes, tx_len, hashes + ((index + 1U) * 32U));
-           free(tx_bytes);
+    size_t hash_count = tmpl->transaction_count + 1U;
+    uint8_t *hashes = calloc(hash_count, 32U);
+    uint8_t *coinbase_txid_ser = NULL;
+    uint8_t *coinbase_block_ser = NULL;
+    size_t coinbase_txid_len = 0;
+    size_t coinbase_block_len = 0;
+    if (!hashes ||
+        build_coinbase_tx(tmpl, g_payout_script_hex, has_witness, commitment,
+                          &coinbase_txid_ser, &coinbase_txid_len,
+                          &coinbase_block_ser, &coinbase_block_len) != 0) {
+        fprintf(stderr,
+                "[gapcoin_work] coinbase build failed: height=%u flags=%s "
+                "payout=%s\n",
+                tmpl->height, tmpl->coinbaseaux ? tmpl->coinbaseaux : "(none)",
+                g_payout_script_hex ? g_payout_script_hex : "(OP_TRUE)");
+        free(hashes);
+        free(txids);
+        free(wtxids);
+        free(coinbase_txid_ser);
+        free(coinbase_block_ser);
+        return -1;
     }
 
-    while (hash_count > 1U) {
-        size_t next_count = (hash_count + 1U) / 2U;
-        for (size_t index = 0; index < hash_count; index += 2U) {
-            size_t right = index + 1U < hash_count ? index + 1U : index;
-            uint8_t pair[64];
-            memcpy(pair, hashes + (index * 32U), 32);
-            memcpy(pair + 32, hashes + (right * 32U), 32);
-            double_sha256(pair, sizeof(pair), hashes + ((index / 2U) * 32U));
-        }
-        hash_count = next_count;
+    double_sha256(coinbase_txid_ser, coinbase_txid_len, hashes);
+    if (tmpl->transaction_count > 0) {
+        memcpy(hashes + 32U, txids, tmpl->transaction_count * 32U);
     }
+    merkle_root_in_place(hashes, hash_count, merkle_root);
 
-    memcpy(merkle_root, hashes, 32);
     free(hashes);
+    free(txids);
+    free(wtxids);
+    free(coinbase_txid_ser);
+    free(coinbase_block_ser);
     return 0;
 }
 
@@ -310,8 +488,10 @@ int gapcoin_gbt_work_next_hash(struct gapcoin_gbt_work *work,
    build_coinbase_tx(): version(4) + vin count(1) + prevout(32) + index(4) +
    script len(1) + script(<=100, the builder's own guard) + sequence(4) +
    vout count(1) + value(8) + payout len(1) + payout(<=512) + locktime(4)
-   = 672 bytes; rounded up to keep the arithmetic headroom obvious. */
-#define GAPCOIN_COINBASE_TX_MAX 768U
+   = 672 bytes; with a witness commitment output (8 + 1 + 38) and the 32-byte
+   coinbase witness stack plus marker/flag it can reach ~760 bytes, so round
+   up to keep the arithmetic headroom obvious. */
+#define GAPCOIN_COINBASE_TX_MAX 1024U
 
 size_t gapcoin_gbt_submission_hex_need(const struct block_template *tmpl,
                                        size_t nadd_len) {
@@ -364,17 +544,35 @@ int gapcoin_gbt_work_build_submission_bytes(const uint8_t header_prefix[80],
     memcpy(header + header_len, nadd, nadd_len);
     header_len += nadd_len;
 
+    uint8_t *txids = NULL;
+    uint8_t *wtxids = NULL;
+    int has_witness = 0;
+    uint8_t commitment[38];
+    uint8_t *coinbase_txid_ser = NULL;
+    uint8_t *coinbase_tx = NULL;
+    size_t coinbase_txid_len = 0;
     size_t coinbase_len = 0;
-    uint8_t *coinbase_tx = build_coinbase_tx(tmpl, g_payout_script_hex, &coinbase_len);
-    if (!coinbase_tx) {
+    if (template_tx_hashes(tmpl, &txids, &wtxids, &has_witness) != 0 ||
+        (has_witness &&
+         build_witness_commitment(tmpl, wtxids, commitment) != 0) ||
+        build_coinbase_tx(tmpl, g_payout_script_hex, has_witness, commitment,
+                          &coinbase_txid_ser, &coinbase_txid_len,
+                          &coinbase_tx, &coinbase_len) != 0) {
         fprintf(stderr,
                 "[gapcoin_work] coinbase build failed: height=%u flags=%s "
                 "payout=%s\n",
                 tmpl->height, tmpl->coinbaseaux ? tmpl->coinbaseaux : "(none)",
                 g_payout_script_hex ? g_payout_script_hex : "(OP_TRUE)");
+        free(txids);
+        free(wtxids);
+        free(coinbase_txid_ser);
+        free(coinbase_tx);
         free(header);
         return -1;
     }
+    free(txids);
+    free(wtxids);
+    free(coinbase_txid_ser);
 
     size_t total_txs = 1U + tmpl->transaction_count;
     uint8_t **tx_bytes = calloc(total_txs, sizeof(*tx_bytes));

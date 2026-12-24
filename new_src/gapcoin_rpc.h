@@ -38,8 +38,9 @@ struct block_template {
     uint64_t difficulty;          /* Full 64-bit Gapcoin difficulty */
     uint64_t coinbasevalue;
     char *coinbaseaux;            /* Required coinbase scriptSig data */
-    char **transaction_hashes;    /* Transaction IDs in template order */
-    char **transaction_data;      /* Raw tx hex, required to reassemble a submittable block */
+    char **transaction_hashes;    /* Transaction IDs (txid, no witness) in template order */
+    char **transaction_data;      /* Raw tx hex (with witness if present), used to reassemble a block */
+    char *default_witness_commitment; /* GBT default_witness_commitment scriptPubKey hex, or NULL */
     size_t transaction_count;
     uint32_t version;
     char *longpollid;             /* For longpoll support */

@@ -106,6 +106,202 @@ static int test_nadd_bounds(const uint8_t nadd[90]) {
     return failures;
 }
 
+static int block_contains(const uint8_t *hay, size_t hay_len,
+                          const uint8_t *needle, size_t needle_len) {
+    if (needle_len == 0 || hay_len < needle_len) return 0;
+    for (size_t i = 0; i + needle_len <= hay_len; i++) {
+        if (memcmp(hay + i, needle, needle_len) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Helper: return the offset of the tx-count CompactSize in a serialized
+   block (after header_prefix 80 + nonce 4 + shift 2 + nAdd CompactSize+nAdd). */
+static size_t block_tx_count_offset(const uint8_t *block, size_t block_len) {
+    size_t pos = 86;
+    if (pos >= block_len) return 0;
+    size_t nadd_len = 0;
+    if (block[pos] < 0xfd) {
+        nadd_len = block[pos];
+        pos += 1;
+    } else if (block[pos] == 0xfd) {
+        if (pos + 3 > block_len) return 0;
+        nadd_len = (size_t)block[pos + 1] | ((size_t)block[pos + 2] << 8);
+        pos += 3;
+    } else if (block[pos] == 0xfe) {
+        if (pos + 5 > block_len) return 0;
+        nadd_len = (size_t)block[pos + 1] | ((size_t)block[pos + 2] << 8) |
+                   ((size_t)block[pos + 3] << 16) |
+                   ((size_t)block[pos + 4] << 24);
+        pos += 5;
+    } else {
+        if (pos + 9 > block_len) return 0;
+        nadd_len = 0;
+        for (int i = 0; i < 8; i++)
+            nadd_len |= (size_t)block[pos + 1 + i] << (8 * i);
+        pos += 9;
+    }
+    if (nadd_len > block_len - pos) return 0;
+    pos += nadd_len;
+    return pos <= block_len ? pos : 0;
+}
+
+/* ---- Witness template regression (2026-12-24) ---------------------------
+   A mempool taproot transaction made the miner hash raw tx data (the wtxid)
+   into the block merkle root and omit the BIP141 witness commitment, so
+   submitblock rejected the block with bad-txnmrklroot. The expected values
+   below come from an independent Python oracle for this synthetic template
+   (legacy tx + witness tx); the txids are what a node reports for them. */
+static int test_witness_template(void) {
+    int failures = 0;
+    static char prevhash[] =
+        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    static char tx_legacy[] =
+        "0100000001111111111111111111111111111111111111111111111111111111"
+        "1111111111000000000151ffffffff01e803000000000000015100000000";
+    static char tx_witness[] =
+        "020000000001012222222222222222222222222222222222222222222222"
+        "2222222222222222220100000000ffffffff01d007000000000000225120"
+        "333333333333333333333333333333333333333333333333333333333333"
+        "333301204444444444444444444444444444444444444444444444444444"
+        "44444444444400000000";
+    static char txid_legacy[] =
+        "08a2581964e3cf993e4bc919b3437bb364e6a13b7f6d1a0d4cc3f95d2f2c7736";
+    static char txid_witness[] =
+        "b7b160fb24576a83dc01b50a9d1f8e8a1895e468af790940e4eb09a39fa6b191";
+    static char commitment_hex[] =
+        "6a24aa21a9edae29a5d33ac07a6fe9c5a8d218dd70a5ec26a9eaa7ab847cd6efe9651c5b77b1";
+    static const uint8_t expected_merkle[32] = {
+        0x10, 0x29, 0x3a, 0x4d, 0x5f, 0xe7, 0xed, 0x3d,
+        0xdb, 0xbb, 0x4a, 0xac, 0x84, 0xfb, 0x2f, 0xce,
+        0xbf, 0x2d, 0xf9, 0xda, 0xc2, 0x12, 0x73, 0x08,
+        0x8b, 0x48, 0xf8, 0xc7, 0xd8, 0x88, 0xd7, 0x83,
+    };
+    static const uint8_t expected_merkle_legacy[32] = {
+        0x81, 0x6d, 0xd1, 0x99, 0xf1, 0x74, 0x73, 0xed,
+        0xd3, 0x38, 0xe3, 0x2b, 0x95, 0xae, 0xfb, 0x63,
+        0x8d, 0xff, 0xdf, 0x05, 0xa9, 0xc8, 0x99, 0x08,
+        0x02, 0xba, 0x4b, 0xe8, 0x6c, 0x77, 0x16, 0xd6,
+    };
+
+    struct block_template tmpl;
+    memset(&tmpl, 0, sizeof(tmpl));
+    char *hashes[2] = {txid_legacy, txid_witness};
+    char *datas[2] = {tx_legacy, tx_witness};
+    tmpl.previousblockhash = prevhash;
+    tmpl.height = 2586798;
+    tmpl.curtime = 1798133659;
+    tmpl.version = 0x20000000;
+    tmpl.difficulty = 0x00185b935f47ab01ULL;
+    tmpl.coinbasevalue = 38146342;
+    tmpl.transaction_count = 2;
+    tmpl.transaction_hashes = hashes;
+    tmpl.transaction_data = datas;
+    tmpl.default_witness_commitment = commitment_hex;
+
+    gapcoin_work_set_payout_script_hex(
+        "5120b33c77c31add965fe2f8b9d710e149e44edb45ea23f5485e62110abd6364d692");
+
+    struct gapcoin_gbt_work work;
+    if (gapcoin_gbt_work_init(&work, &tmpl) != 0) {
+        printf("FAIL: witness template work init failed\n");
+        gapcoin_work_set_payout_script_hex(NULL);
+        return 1;
+    }
+    if (memcmp(work.header_prefix + 36, expected_merkle, 32) != 0) {
+        printf("FAIL: witness template merkle root is not the txid-based root\n");
+        failures++;
+    } else {
+        printf("PASS: witness template merkle root uses txids\n");
+    }
+
+    char *hex = (char *)malloc(GAPCOIN_SUBMIT_HEX_CAP);
+    uint8_t nadd[16];
+    memset(nadd, 0x11, sizeof(nadd));
+    nadd[15] = 0;
+    uint8_t *block = NULL;
+    size_t block_len = 0;
+    if (!hex || gapcoin_gbt_work_build_submission_bytes(
+                    work.header_prefix, work.nonce, &tmpl, 998, nadd, 16,
+                    hex, GAPCOIN_SUBMIT_HEX_CAP) != 0) {
+        printf("FAIL: witness template block assembly failed\n");
+        failures++;
+    } else {
+        size_t hex_len = strlen(hex);
+        block = (uint8_t *)malloc(hex_len / 2 + 1);
+        block_len = block ? decode_hex_bytes(hex, block, hex_len / 2 + 1) : 0;
+        if (!block || block_len == 0) {
+            printf("FAIL: cannot decode assembled witness block\n");
+            failures++;
+        } else {
+            size_t commit_bytes = strlen(commitment_hex) / 2;
+            uint8_t commitment[38];
+            decode_hex_bytes(commitment_hex, commitment, sizeof(commitment));
+            if (memcmp(block + 36, expected_merkle, 32) != 0) {
+                printf("FAIL: assembled block header merkle root mismatch\n");
+                failures++;
+            }
+            if (!block_contains(block, block_len, commitment, commit_bytes)) {
+                printf("FAIL: coinbase lacks the witness commitment output\n");
+                failures++;
+            }
+            size_t cb_off = block_tx_count_offset(block, block_len);
+            if (cb_off != 0) cb_off += 1; /* skip the 1-byte tx count */
+            if (cb_off == 0 || cb_off + 6 > block_len ||
+                block[cb_off + 4] != 0x00 || block[cb_off + 5] != 0x01) {
+                printf("FAIL: coinbase is not serialized with witness data\n");
+                failures++;
+            }
+            if (failures == 0) {
+                printf("PASS: witness block carries commitment output and coinbase witness stack\n");
+            }
+        }
+    }
+    free(block);
+    free(hex);
+
+    /* A legacy-only template must keep the old shape: txid-based root, no
+       witness commitment output, coinbase without witness marker. */
+    tmpl.transaction_count = 1;
+    tmpl.default_witness_commitment = NULL;
+    if (gapcoin_gbt_work_init(&work, &tmpl) != 0) {
+        printf("FAIL: legacy template work init failed\n");
+        failures++;
+    } else if (memcmp(work.header_prefix + 36, expected_merkle_legacy, 32) != 0) {
+        printf("FAIL: legacy template merkle root mismatch\n");
+        failures++;
+    } else {
+        char *hex2 = (char *)malloc(GAPCOIN_SUBMIT_HEX_CAP);
+        uint8_t zero_nadd = 0;
+        if (!hex2 || gapcoin_gbt_work_build_submission_bytes(
+                         work.header_prefix, work.nonce, &tmpl, 26,
+                         &zero_nadd, 1, hex2, GAPCOIN_SUBMIT_HEX_CAP) != 0) {
+            printf("FAIL: legacy template block assembly failed\n");
+            failures++;
+        } else {
+            size_t l = strlen(hex2);
+            uint8_t *b2 = (uint8_t *)malloc(l / 2 + 1);
+            size_t n2 = b2 ? decode_hex_bytes(hex2, b2, l / 2 + 1) : 0;
+            size_t off = n2 ? block_tx_count_offset(b2, n2) : 0;
+            if (off != 0) off += 1; /* skip the 1-byte tx count */
+            uint8_t commitment[38];
+            decode_hex_bytes(commitment_hex, commitment, sizeof(commitment));
+            if (!n2 || off == 0 || off + 6 > n2 || b2[off + 4] != 0x01 ||
+                block_contains(b2, n2, commitment, sizeof(commitment))) {
+                printf("FAIL: legacy block unexpectedly carries witness data\n");
+                failures++;
+            } else {
+                printf("PASS: legacy template keeps non-witness coinbase\n");
+            }
+            free(b2);
+        }
+        free(hex2);
+    }
+
+    gapcoin_work_set_payout_script_hex(NULL);
+    return failures;
+}
+
 int main(void) {
     int failures = 0;
 
@@ -128,6 +324,7 @@ int main(void) {
     for (int i = 0; i < 90; i++) nadd[i] = (uint8_t)((i * 13 + 5) & 0xff);
     nadd[89] = 0x01;  /* most-significant byte nonzero */
     failures += test_nadd_bounds(nadd);
+    failures += test_witness_template();
 
     char hex[GAPCOIN_SUBMIT_HEX_CAP];
     int rc = gapcoin_gbt_work_build_submission_bytes(

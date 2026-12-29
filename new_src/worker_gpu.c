@@ -1861,6 +1861,7 @@ struct fused_flight {
     uint64_t generation;
     double merit_threshold;
     uint64_t needed_gap;        /* per generation */
+    uint64_t owned_rel;         /* owned start range after base (yield trim) */
     uint64_t back_limit;
     uint64_t head_end;
     uint64_t need_off;
@@ -2180,7 +2181,7 @@ static int crt_fused_collect_batch(struct gpu_sieve_ctx *gpu_sieve,
             atomic_fetch_add(&g_worker_stats[worker_id].smart_tail_skipped, 1);
         }
 
-        uint64_t owned_limit = fl->back_limit + fl->needed_gap;
+        uint64_t owned_limit = fl->back_limit + fl->owned_rel;
         crt_scan_gaps(worker_id, fl->height, wv->nonce, fl->generation,
                       fl->merit_threshold, rt, wv->window_base, wv->nadd0,
                       fl->back_limit, p1, p2, nadd_full,
@@ -2275,7 +2276,7 @@ static int crt_fused_fullscan_flight(struct gpu_sieve_ctx *gpu_sieve,
         return 0;
 
     uint32_t cum = 0;
-    uint64_t owned_limit = fl->back_limit + fl->needed_gap;
+    uint64_t owned_limit = fl->back_limit + fl->owned_rel;
     for (int i = 0; i < fl->n_windows; i++) {
         uint32_t cnt = fl->wins[i].count;
         uint32_t passes = 0;
@@ -2545,7 +2546,7 @@ static int crt_fused_chain_flight(struct gpu_sieve_ctx *gpu_sieve,
     if (rounds >= max_rounds)
         return 0;               /* fail-closed: chain did not terminate */
 
-    uint64_t owned_limit = fl->back_limit + fl->needed_gap;
+    uint64_t owned_limit = fl->back_limit + fl->owned_rel;
     for (uint32_t i = 0; i < K; i++) {
         uint32_t cnt = fl->wins[i].count;
         atomic_fetch_add(&g_worker_stats[worker_id].candidates_generated,
@@ -2652,7 +2653,7 @@ static void crt_fused_chain_verify(struct gpu_sieve_ctx *gpu_sieve,
         }
     }
     uint32_t cum = 0, bad_windows = 0, bad_pairs = 0;
-    uint64_t owned_limit = fl->back_limit + fl->needed_gap;
+    uint64_t owned_limit = fl->back_limit + fl->owned_rel;
     for (int i = 0; i < fl->n_windows; i++) {
         uint32_t cnt = fl->wins[i].count;
         /* Mirror crt_scan_gaps: the reported pairs are gap_detection_find's
@@ -3308,6 +3309,26 @@ void *worker_thread_run_crt(void *arg) {
     if (back_limit < 4096) back_limit = 4096;
     if (back_limit & 1ULL) back_limit++;   /* keep window_base even */
 
+    /* Yield-trimmed CRT window (env CRT_WINDOW_OWNED=<adders>): own gap
+       starts [0, U) relative to the aligned base and scan [0, U +
+       needed_gap) instead of the legacy owned range [back_limit,
+       back_limit + needed_gap) over a [base - back_limit,
+       base + 2*needed_gap) scan.  A fixed scan of U + needed_gap can only
+       prove starts < U, so U must cover the cover's yield mass (the y24p5
+       live-merit mass ends by ~16-18k; U=16000 keeps ~95 % of the legacy
+       yield).  Unset keeps the legacy geometry. */
+    uint64_t crt_owned_override = 0;
+    {
+        const char *ow = getenv("CRT_WINDOW_OWNED");
+        if (ow && ow[0]) {
+            long v = strtol(ow, NULL, 10);
+            if (v >= 1024) {
+                crt_owned_override = (uint64_t)v;
+                back_limit = 0;
+            }
+        }
+    }
+
     uint64_t max_interval = rt->window + back_limit + 2;
     uint64_t sieve_limit = config->sieve_limit;
     if (sieve_limit < 2) sieve_limit = 2;
@@ -3934,11 +3955,24 @@ void *worker_thread_run_crt(void *arg) {
 
             uint8_t h256[32];
             if (gapcoin_gbt_hash_nonce(hdr80, nonce, h256) == 0) {
-                /* Scan window = 2 * needed_gap at the live (mining) merit. */
+                /* Scan window = 2 * needed_gap at the live (mining) merit,
+                   or owned_rel + needed_gap in the yield-trimmed geometry. */
                 uint64_t needed_gap = (uint64_t)ceil(merit_threshold * logbase);
                 if (needed_gap < 2) needed_gap = 2;
-                uint64_t scan_window = 2 * needed_gap;
-                if (scan_window > rt->window) scan_window = rt->window;
+                uint64_t owned_rel = needed_gap;
+                uint64_t scan_window;
+                if (crt_owned_override) {
+                    owned_rel = crt_owned_override;
+                    scan_window = owned_rel + needed_gap;
+                    if (scan_window > rt->window) {
+                        scan_window = rt->window;
+                        owned_rel = scan_window > needed_gap
+                                        ? scan_window - needed_gap : 0;
+                    }
+                } else {
+                    scan_window = 2 * needed_gap;
+                    if (scan_window > rt->window) scan_window = rt->window;
+                }
                 if (scan_window < 2) scan_window = 2;
 
                 /* Solve the CRT alignment for this header. */
@@ -4061,7 +4095,7 @@ void *worker_thread_run_crt(void *arg) {
                                 head_end_v += (uint64_t)(12.0 * logbase);
                             }
                             uint64_t need_off_v =
-                                back_limit + needed_gap;
+                                back_limit + owned_rel;
                             int split_v = chain_on ? 0 :
                                 (need_off_v < head_end_v) &&
                                 (head_end_v - need_off_v >=
@@ -4217,6 +4251,7 @@ void *worker_thread_run_crt(void *arg) {
                                     fl->generation = generation;
                                     fl->merit_threshold = merit_threshold;
                                     fl->needed_gap = needed_gap;
+                                    fl->owned_rel = owned_rel;
                                     fl->back_limit = back_limit;
                                     fl->head_end = head_end_v;
                                     fl->need_off = need_off_v;
@@ -4506,7 +4541,7 @@ void *worker_thread_run_crt(void *arg) {
                         /* A prime at >= needed_gap and < gap_target closes
                            every owned gap inside the covering, so the
                            uncovered tail can be skipped entirely. */
-                        uint64_t need_off = back_limit + needed_gap;
+                        uint64_t need_off = back_limit + owned_rel;
                         int have_closing = 0;
                         for (uint32_t i = 0; i < head_count; i++) {
                             if (candidate_offsets[i] >= need_off && is_prime[i]) {
@@ -4568,8 +4603,8 @@ void *worker_thread_run_crt(void *arg) {
 #endif
 
                         /* A gap is owned when its first prime lies below
-                           needed_gap relative to the aligned base. */
-                        uint64_t owned_limit = back_limit + needed_gap;
+                           owned_rel relative to the aligned base. */
+                        uint64_t owned_limit = back_limit + owned_rel;
 
                         crt_scan_gaps(worker_id, height, nonce, generation,
                                       merit_threshold, rt, window_base, nadd0_row,

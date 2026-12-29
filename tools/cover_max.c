@@ -452,6 +452,8 @@ int main(int argc, char **argv) {
     double ymin = 0.0;
     int optimize_yield = 0;
     unsigned long extend_to = 0;
+    long long yspan_lo = 0, yspan_hi = 0;
+    int have_yspan = 0;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--file") && i + 1 < argc)
@@ -493,6 +495,15 @@ int main(int argc, char **argv) {
             }
         } else if (!strcmp(argv[i], "--yield-min-merit") && i + 1 < argc)
             ymin = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--yield-span") && i + 1 < argc) {
+            if (sscanf(argv[++i], "%lld,%lld", &yspan_lo, &yspan_hi) == 2 &&
+                yspan_hi > yspan_lo + 2)
+                have_yspan = 1;
+            else {
+                fprintf(stderr, "--yield-span wants LO,HI with HI > LO\n");
+                return 1;
+            }
+        }
         else if (!strcmp(argv[i], "--optimize-yield"))
             optimize_yield = 1;
         else if (!strcmp(argv[i], "--extend-to") && i + 1 < argc)
@@ -635,6 +646,12 @@ int main(int argc, char **argv) {
         }
         covering_hunt_geometry((uint32_t)g_shift, gap_target,
                                ymin > 0.0 ? ymin : mmin, &yc);
+        if (have_yspan) {
+            /* Custom miner geometry: evaluate only starts inside
+               [yspan_lo, yspan_hi - g), the range the caller owns. */
+            yc.span_lo = yspan_lo;
+            yc.span_hi = yspan_hi;
+        }
         yc.merits = n_ymerits ? ymerits : NULL;
         yc.gaps = n_ygaps ? ygaps : NULL;
         yc.n_targets = n_yt;

@@ -528,3 +528,244 @@ Consequence (HYPOTHESIS, not yet a controlled measurement): the single RTX
 for block over 15.4 h.  The clean test is to run `yield_m40` on one 3060 and
 `strong_m40` on the other (or switch the fleet to `yield_m40`) at the same
 difficulty; the model predicts about +20 % accepted blocks per GPU-hour.
+
+## 12. Mining-cover yield anneal at shift 506, m40 (2026-12-26)
+
+Requested: a yield-optimized mining cover for shift 506 and merit 40 — the
+shift of the A. Garg 2026 record (gap 16094, merit 30.4833 at
+`869712604531 * 541#/210 - 7082`, 230 digits): the start has 762 bits, so in
+Gapcoin form `start = h256 << shift + adder` it is shift 506 (hash = start >>
+506, adder 505 bits).
+
+Geometry: `logbase = 762·ln2 = 528.178`, `logn = 761·ln2 = 527.485`,
+`gap_target = ceil(40·logbase) = 21128`, yield span `[-4096, 30636)`, 74
+primes (373#, `log2 P = 500.471`, 5.53 bits of headroom; 75 primes would need
+509.04 bits and do not fit the mining budget).  No shift-506 cover existed, so
+the seeds are the shift-509/507 p74 family retargeted to `shift 506`,
+`merit 40.00`, `gap_target 21128`:
+
+| retargeted seed | survivors | Y30 | Y35 | Y40 | Y45 |
+|---|---:|---:|---:|---:|---:|
+| `shift509_p74_covermax_m38` | 1595 | 8.7687e-10 | 1.0411e-11 | 1.0360e-13 | 8.8942e-16 |
+| `shift509_p74_strong_m38` | 1601 | 8.1627e-10 | 9.4480e-12 | 9.1850e-14 | 7.6987e-16 |
+| `shift509_p74_lex_m38` | 1604 | 8.2439e-10 | 9.1463e-12 | 8.6097e-14 | 6.9234e-16 |
+| `shift507_p74_lex_m36` | 1609 | 1.0114e-09 | 1.0291e-11 | 8.7589e-14 | 6.4942e-16 |
+| `shift509_p74_m35` | 1621 | 7.3994e-10 | 7.9958e-12 | 7.1340e-14 | 5.4732e-16 |
+| `cover_max --primes 74 --anneal` 60 s from scratch | 1584 | 2.5742e-10 | 3.1832e-12 | 3.9750e-14 | 3.1408e-16 |
+| `gen_crt` evolution+anneal (strength 500, 29 s) | 1594 | 2.4779e-10 | 3.0097e-12 | 3.6596e-14 | 3.0447e-16 |
+
+Shipped: `data/crt/m23/shift506_p74_yield_m40.txt` (1597 survivors, coverage
+92.4410 %):
+
+| file | survivors | Y16 | Y20 | Y24 | Y30 | Y35 | Y40 | Y45 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `shift506_p74_yield_m40.txt` | **1597** | **1.0097e-04** | **4.0323e-06** | **1.4845e-07** | **8.8495e-10** | **1.0467e-11** | **1.0386e-13** | **8.8953e-16** |
+| ratio to the seed | +2 | x1.017 | x1.020 | x1.017 | x1.009 | x1.005 | x1.003 | x1.000 |
+
+`Y_m` = `cover_max --file F --yield-merits m` = expected gaps >= m·logn per
+window over the walker's span `[-4096, 30636)`.  Command:
+
+```sh
+bin/cover_max --file <shift509_p74_covermax_m38 retargeted to shift 506/m40> \
+    --yield-merits 35,40,45 --yield-min-merit 35 --optimize-yield \
+    --moves 200000 --seconds 300 --seed 1 \
+    --out data/crt/m23/shift506_p74_yield_m40.txt
+bin/test_crt_runtime data/crt/m23/shift506_p74_yield_m40.txt   # ALL TESTS PASSED
+```
+
+Search evidence: all six 300 s arms from the `covermax_m38` and `strong_m38`
+seeds (four `covermax` seeds, one `strong`, one `--yield-merits 40`-only,
+29-54 calls each) converged to the identical residue set: from `covermax_m38`
+only prime 353 moved (174 -> 51; `strong_m38` additionally 11: 10 -> 5),
+survivors 1595 -> 1597, objective `-Σ ln Y` over 35/40/45 = 89.834318
+(seed 89.842359; `-ln Y40` 29.895732 from 29.898239).  The other seeds end in
+their own, worse optima: `lex_m38` and `m35` 89.942827 (1601 survivors),
+`lex_m36` 89.927192 (1598), from-scratch anneal 92.877003 (1589), `gen_crt`
+evolution 92.751708 (1607).  Six perturb-and-anneal restarts from the best
+cover (2-4 primes re-randomized, 120 s) returned to the same file 5/6 times
+(one stuck at 89.937413); slower-cooling arms (`--moves 1000000`, default and
+`--t-start 0.05`, and `--moves 400000 --t-start 0.01`) and high-temperature
+arms (`--t-start 0.2`, `0.05`) found nothing better.  The yield annealer is
+therefore at a local optimum for these targets, and the gain over the best
+existing seed is small (+0.25 % at m40): the shift-509 `covermax_m38` residues
+were already yield-friendly at this geometry.
+
+Pricing (`scripts/record_price.py --cover data/crt/m23/shift506_p74_yield_m40.txt
+--merit 40`, "gaps >= merit 40.000, g >= 21128 adders"): exact yield
+9.8661e-14 gaps/window (the logbase-threshold convention; the logn-threshold
+Y40 above is 1.0386e-13), mean 1.013e13 windows, median 7.023e12, 80 % budget
+1.631e13.  For scale, the shift-998 `yield_m40` cover's Y40 is 1.5412e-12 per
+window (x15), and the shift-509 p96 hunt cover's is 9.1680e-13 (x9); those
+geometries are different, so this is a per-window comparison only, not per
+second.  No GPU walk of the new file has been run; layer: model prediction.
+
+### Fleet outcome on the yield cover (measured 2026-12-29)
+
+The fleet (gap20, 2x RTX 3060 12 GB, `--threads 8 --sieve-primes 24000000`) has
+been running `shift998_p128_yield_m40.txt` continuously since 2026-12-24
+17:40:20 UTC (PID 3354846, stdout on a tty; the only log is
+`gapminer_records.log`).  In 104.1 h to 2026-12-29 01:49 UTC: 2225 accepted
+blocks (21.4/h), 48 stale and 6 rejected gaps (highest lost merits 29.97 and
+26.17, so nothing high-merit was lost); both GPUs at 100 %, no Xid.
+
+Best gap: **merit 35.7202**, height **2588108**, 2026-12-26 20:54:37 UTC, gap
+**31048** — a FIRST_KNOWN_OCCURRENCE record for that length (previous table
+value 25.4645; `merits.txt` now `31048 35.7202 Gapcoin`; the explorer shows it
+as `REC`, record_status tie at the 4-decimal table precision).  It came 51.2 h
+into the run.  Accepted merit counts in the run: >=30 32, >=31 15, >=32 4,
+>=33 1, >=34 1, >=35 1, >=36 0; next best 32.5502 (2587405), 32.5129 (2587881),
+32.2907 (2587007), 31.9604 (2589351), 31.7097 (2587530).  Whole log (Dec
+21-29, 3539 accepted across the shift 511 / 998 strong / 998 yield covers):
+only three blocks >= 33 — 35.7202, 33.6677 (Dec 24), 33.2706 (Dec 23).
+
+Why nothing above 35.7 yet is the tail, not a fault.  At the measured rate
+(2225 accepted at mean template merit 24.20; `Y(24.20) = 8.1124e-7`/window
+implies ~7320 win/s for the pair, v.s. 6972 model-implied in Dec 22): 104.1 h =
+2.74e9 windows, so expected vs observed counts are >=30 22.3 / 32, >=31 9.8 /
+15, >=32 4.3 / 4, >=33 1.9 / 1, >=34 0.8 / 1, >=35 0.34 / 1, >=36 0.14 / 0 and
+>=40 0.004 / 0.  The yield decays x0.42 per merit step, so at 7320 win/s the
+mean wait is ~13 d for a gap >= 35, ~30 d >= 36, ~72 d >= 37, ~173 d >= 38,
+~421 d >= 39, **~2.8 years >= 40** (fleet alone; ~1.6 years fleet+dev at
+~12.9k win/s), ~17 years >= 42.  The 35.7202 find at 51 h was early for its
+class.  The dev's 36.6326 (Dec 22, 24 min in) is a bigger outlier: >= 36 is
+expected every ~40 days even on the 3070.  Nothing in the fleet run needs
+changing; the only lever for a 40+ is hash rate x time.
+
+### Measured deep tail vs the yield model (2026-12-29)
+
+All shift-998 blocks of dev+fleet since the shift-998 runs began (2026-12-22
+06:00 -> 2026-12-29 01:50 UTC, 3964 blocks, covers `shift998_p128_strong_m40`
+then `shift998_p128_yield_m40`) against the yield model summed over each
+block's own difficulty, `sum_i Y(t)/Y(d_i)`:
+
+| merit >= | observed | model expected | obs / exp |
+|---:|---:|---:|---:|
+| 28 | 224 | 206.7 | 1.08 |
+| 29 | 99 | 92.8 | 1.07 |
+| 30 | 52 | 41.2 | 1.26 |
+| 31 | 26 | 18.2 | 1.43 |
+| 32 | 10 | 7.9 | 1.26 |
+| 33 | 5 | 3.4 | 1.46 |
+| 34 | 3 | 1.5 | 2.04 |
+| 35 | 3 | 0.63 | 4.78 |
+| 36 | 2 | 0.26 | 7.55 |
+| 37 | 0 | 0.11 | 0 |
+
+The measured tail is fatter than the model at the deep end (the model is
+calibrated only to m24 and "conservative deeper", §4).  Three events >= 35
+against 0.63 expected (Poisson P(>=3) = 2.6 %) and two >= 36 against 0.26
+(P(>=2) = 2.9 %): suggestive, not yet a measurement.  The two 36s are dev
+machine blocks **2585504 merit 36.6326** (2026-12-22 17:24:56, 20 min after
+the dev switched to the yield cover) and **2586381 merit 36.4277**
+(2026-12-24 00:34:16); the fleet's 2225 blocks since Dec 24 17:40 top out at
+35.7202 (2588108).  Fitting the decay ratio from 30 to 34 gives ~0.49 per
+merit against the model's 0.435; carried to m40 that is ~4.2x the model's
+Y40 (wait ~243 d for the fleet instead of ~1026 d), but it extrapolates two
+to three events.  Watch the >=33..36 counts over the next weeks; at ~50
+blocks >= 30 per week a month of data gives ~200 >= 30 events, enough for a
+real slope.
+
+### Live-merit annealed cover (2026-12-29)
+
+`data/crt/m23/shift998_p128_y24p5_m40.txt` — the `yield_m40` template re-annealed
+at the current live difficulty instead of at m40 (same 128 primes, shift 998,
+gap_target 34769, n_candidates 2203):
+
+```
+bin/cover_max --file data/crt/m23/shift998_p128_yield_m40.txt \
+  --yield-merits 24.5,25 --yield-min-merit 24.5 \
+  --optimize-yield --moves 500000 --seconds 45 --seed 7 \
+  --out data/crt/m23/shift998_p128_y24p5_m40.txt
+bin/test_crt_runtime data/crt/m23/shift998_p128_y24p5_m40.txt   # ALL TESTS PASSED
+```
+
+| cover | Y(24.5) | Y(25) | Y(40) |
+|---|---:|---:|---:|
+| `shift998_p128_yield_m40.txt` | 6.4265e-7 | 4.3680e-7 | 1.5412e-12 |
+| `shift998_p128_y24p5_m40.txt` | **8.8235e-7** (x1.373) | **5.9200e-7** (x1.355) | 1.2087e-12 (x0.784) |
+
+The miner-geometry model over the real window (+40 % at m24.48) agrees, and a
+GPU A/B at `--merit 18` (4 threads, two 92 s arms each) measured 106.6 vs 72.2
+candidate gaps per million windows = **x1.48** (Poisson SE ~15 %, model x1.62).
+Window rate is unchanged (6076 vs 6216 win/s, 93.0 vs 94.2 MR tests/window).
+Warm starts from the annealed file (seeds 11/21, merits 24,24.5,25) found no
+further gain — local optimum for this template.  Combined with `--threads 4`
+(+24 % win/s on the 3070, see 2026-12-29 entry in `MEMORY.md`) it is ~x1.74
+blocks/h at live difficulty (~23-25 blk/h on dev against 14.3 measured),
+trading 22 % of Y40.  The file was synced to the fleet host on 2026-12-29
+(md5 aa24418546677782c64f4e5e8b8bf563, `test_crt_runtime` ALL TESTS PASSED
+there too); the fleet miner was stopped by SIGTERM on the user's request
+2026-12-29 14:38 UTC so the user can start it on the new cover.  Keep
+`yield_m40` where the m40 hunt is the objective, use the y24p5 file while
+live difficulty stays in the 24-26 band.
+
+
+### Yield-trimmed miner window (2026-12-29)
+
+The cover's yield mass at live merit sits in starts `[0, ~16k]`; the legacy
+miner scans `[base-4096, base+2*needed_gap)` (46,654 adders at m24.5, g=21279)
+and owns starts `[-4096, needed_gap)` (21,279 adders).  In any window a
+qualifying pair (p, q) satisfies `q <= scan_end - 1`, hence
+`p <= scan_end - 1 - g = owned_limit - 1`: the legacy owned range already
+contains every pair the scan can prove.  Trimming is therefore purely about
+dropping scan adders whose starts carry little yield: `CRT_WINDOW_OWNED=U`
+sets `back_limit = 0`, owned starts `[0, U)` and scan `[0, U + needed_gap)`.
+**`U` itself — not the chain anchor — bounds the scannable starts**: a gap
+starting above `U` has its endpoint beyond `U + g` and is never seen.
+
+Model yields (`bin/cover_max --yield-span`, `shift998_p128_y24p5_m40.txt`,
+m24.5, g=21279):
+
+| geometry | owned starts | scan adders | Y (m24.5) | vs legacy |
+|---|---|---:|---:|---:|
+| legacy | [-4096, 21279) | 46,654 | 8.801e-7 | 1.000 |
+| U=4000 | [0, 4000) | 25,279 | **1.147e-7** | 0.130 |
+| U=8000 | [0, 8000) | 29,279 | 3.955e-7 | 0.449 |
+| U=12000 | [0, 12000) | 33,279 | 7.154e-7 | 0.813 |
+| U=14000 | [0, 14000) | 35,279 | 7.982e-7 | 0.907 |
+| U=16000 | [0, 16000) | 37,279 | **8.376e-7** | 0.952 |
+| U=18000 | [0, 18000) | 39,279 | 8.497e-7 | 0.965 |
+| U=20000 | [0, 20000) | 41,279 | 8.570e-7 | 0.974 |
+
+**The first attempt (U=4000) was wrong and broke the fleet.**  It kept 87 % of
+the scan but lost 87 % of the yield; the "dynamic owned range" change that
+accompanied it (owned_limit = offset of the chain's last anchor) could not add
+yield because gaps starting above U have endpoints beyond `U + g` (outside the
+candidate list) — and it was in fact a no-op for the emitted set (see above),
+so it has been reverted.  Evidence: fleet ran U=4000 at 11.4k win/s for ~10
+min (6.7M windows, expected ~0.8 candidates at 1.147e-7; none seen, vs ~6
+expected at legacy yield) before being stopped; the legacy-geometry restart
+produced 6 accepted blocks in ~3 min.
+
+**Correct setting: `CRT_WINDOW_OWNED=16000`.**
+
+* Dev 3070, `--threads 4 --sieve-primes 16000000 --merit 24.5`, 62 s arms
+  (interleaved): legacy 6,074/6,180 win/s at 96.3 tests/window -> U=16000
+  **8,627 win/s at 65.3 tests/window (+41 %)**; U=18000 8,476 at 66.6 tests;
+  U=20000 7,649 at 75.3 tests (3rd chain probe starts once
+  `U >= needed_gap - p0`).  Model yield ratio 8.376/8.801 = x0.952 ->
+  **~+34 % blocks/h** at U=16000.
+* Fleet (2x 3060, `--threads 8`, 16M, live merit 24.48): legacy 7,724-7,870
+  win/s at 96.7 tests/window -> **U=16000 10,563-11,160 win/s at 63.3-63.4
+  tests/window (+40 % win/s)**.  First 8 live minutes: 6 candidates, 6/6
+  accepted as blocks (no rejects), 1.13/Mwin (n=6; the model says 0.838/Mwin
+  and historically underpredicts the measured rate by ~1.2x -> ~35-40
+  blocks/h expected for the pair vs ~23-24 before).
+* Chain parity `MINING_JUMP2_VERIFY=1`: `bad_windows=0 bad_pairs=0` on dev at
+  merit 20 for legacy, U=16000 and U=18000 (2048-window flights); a merit-18
+  yield A/B (legacy 22 cand / 358k windows = 6.1e-5, U=16000 29 / 386k =
+  7.5e-5; model ratio 1.01) confirms the chain realizes the full-scan yield
+  of the trimmed window.
+* Chain knob re-sweeps under trim (dev, 65 s): threads 4 best (3 -8 %, 5
+  -29 %), sieve 16M = 20M (12M -14 %, 24M -9 %, 32M -12 %), chunk 8/10/12
+  within noise, kernel band rule best (sos -7 %, cgbn -14 %), K=4096 blocked
+  by VRAM (planner halves 4096 -> 2048 at cap 1200), GPU extract/mark/resid
+  split unchanged (MR 79 % of kernel time).
+* Annealing y24p5 on the trim span `[0, 37726)` (= starts `< 16447` at m24.5)
+  found no further yield: the file is already a local optimum there.
+* `tools/cover_max.c` gained `--yield-span LO,HI` for span-custom yield
+  evals/anneals.
+
+Failed variants (removed): widening the tail windows' slices (tests +30-60 %,
+no win/s gain) and a slice-growth ceiling (tests +10-30 %, gather buffer
+overflow); see CLOSED_FINGERPRINTS.

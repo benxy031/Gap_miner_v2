@@ -112,7 +112,8 @@ def ensure_schema(conn):
             date TEXT,
             time TEXT,
             payout_script TEXT,
-            payout TEXT
+            payout TEXT,
+            hash TEXT
         )
         """
     )
@@ -121,8 +122,11 @@ def ensure_schema(conn):
     # ALTER TABLE ADD COLUMN is metadata-only, so it is instant even on a
     # multi-million-row database; the column is then filled lazily by
     # --backfill-payout (verbosity 2) or by the next sync of that height.
+    # `hash` (the block hash) is written on every store and lets the watch
+    # loop detect a reorg at the synced tip; --verify-tail fills it for rows
+    # that predate the column.
     have = {row[1] for row in conn.execute("PRAGMA table_info(gapchain)")}
-    for column in ("payout_script", "payout"):
+    for column in ("payout_script", "payout", "hash"):
         if column not in have:
             conn.execute(f"ALTER TABLE gapchain ADD COLUMN {column} TEXT")
     # Attribution queries group/filter by coinbase script, which is the only
@@ -198,8 +202,9 @@ def store_block(conn, block, primesps_value=None):
         """
         INSERT INTO gapchain(
             height, difficulty, primesps, shift, adder, startprime,
-            gapsize, merit, primedigits, date, time, payout_script, payout
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            gapsize, merit, primedigits, date, time, payout_script, payout,
+            hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(height) DO UPDATE SET
             difficulty=excluded.difficulty,
             primesps=excluded.primesps,
@@ -212,7 +217,9 @@ def store_block(conn, block, primesps_value=None):
             date=excluded.date,
             time=excluded.time,
             payout_script=COALESCE(excluded.payout_script, payout_script),
-            payout=COALESCE(excluded.payout, payout)
+            payout=CASE WHEN excluded.payout_script IS NOT NULL
+                        THEN excluded.payout ELSE payout END,
+            hash=COALESCE(excluded.hash, hash)
         """,
         (
             height,
@@ -228,8 +235,126 @@ def store_block(conn, block, primesps_value=None):
             time_value,
             payout_script_value,
             payout_value,
+            block.get("hash"),
         ),
     )
+
+
+REORG_SCAN_DEPTH = 200
+
+
+def get_stored_hash(conn, height):
+    row = conn.execute("SELECT hash FROM gapchain WHERE height = ?", (height,)).fetchone()
+    return row[0] if row is not None else None
+
+
+def find_fork_height(conn, rpc, top_height, max_depth=REORG_SCAN_DEPTH):
+    """Highest height <= top_height whose stored hash matches the active
+    chain.  A NULL stored hash (row older than the hash column) stops the
+    walk: there is nothing to compare, and reorgs are shallow."""
+    lowest = max(1, top_height - max_depth + 1)
+    for h in range(top_height, lowest - 1, -1):
+        stored = get_stored_hash(conn, h)
+        if stored is None or rpc("getblockhash", [h]) == stored:
+            return h
+    return None
+
+
+def reconcile_tip(conn, rpc, end, tip, log=print):
+    """Keep the synced suffix on the node's active chain.
+
+    The watch loop used to only react to `tip > end`, so a reorg that replaced
+    a block at `end` (same height, different hash) or shortened the chain left
+    the orphaned row in gapchain.  The explorer indexer handles reorgs itself
+    and re-indexes the active block, but it reads the gap fields from gapchain
+    by height: with a stale row the active block's coinbase/miner_addr got
+    combined with the orphan's shift/gapsize/merit/payout_script.  Returning
+    the common ancestor after deleting the replaced rows makes the caller
+    re-fetch them.  Returns the new synced height."""
+    if end is None:
+        return 0
+    if end > tip:
+        log(f"chain shorter than db: deleting rows above tip {tip} (db had {end})")
+        conn.execute("DELETE FROM gapchain WHERE height > ?", (tip,))
+        conn.commit()
+        end = tip
+    if end <= 0:
+        return end
+    stored = get_stored_hash(conn, end)
+    if stored is None:
+        return end
+    node_hash = rpc("getblockhash", [end])
+    if stored == node_hash:
+        return end
+    log(f"reorg detected at height {end}: db {stored[:16]}... != node {node_hash[:16]}...")
+    fork = find_fork_height(conn, rpc, end)
+    if fork is None:
+        fork = max(0, end - REORG_SCAN_DEPTH)
+        log(f"reorg: no matching stored hash within {REORG_SCAN_DEPTH} blocks; resyncing from {fork + 1}")
+    else:
+        log(f"reorg: re-syncing from height {fork + 1}")
+    conn.execute("DELETE FROM gapchain WHERE height > ?", (fork,))
+    conn.commit()
+    return fork
+
+
+def verify_and_repair_tail(conn, rpc, top_height, count, primesps_mode="calibrated",
+                           recalibrate_every=50, payout=True, log=print):
+    """Re-fetch the highest `count` blocks and repair rows that were written
+    from an orphaned block (possible before reconcile_tip existed), plus
+    backfill `hash` for rows created before the column existed.
+
+    A row whose stored hash equals the active block is left untouched.  A row
+    with NULL hash is compared field by field: if it already matches the
+    active block only the hash is filled, otherwise the row is rewritten.
+    """
+    top = min(int(top_height), int(rpc("getblockcount")))
+    low = max(1, top - count + 1)
+    if top < low:
+        return 0
+    calibrator = PrimespsCalibrator(rpc, every=recalibrate_every) if primesps_mode == "calibrated" else None
+    repaired = 0
+    backfilled = 0
+    for h in range(top, low - 1, -1):
+        block = fetch_block_with_retry(rpc, h, verbosity=2 if payout else 1)
+        bh = block.get("hash")
+        row = conn.execute(
+            "SELECT shift, adder, startprime, gapsize, merit, primedigits, payout_script, hash "
+            "FROM gapchain WHERE height = ?",
+            (h,),
+        ).fetchone()
+        if row is None:
+            pv = calibrator.value_for(block.get("difficulty")) if calibrator is not None else rpc("getnetworkminingpower")
+            store_block(conn, block, pv)
+            repaired += 1
+            continue
+        if row[7] is not None and row[7] == bh:
+            continue
+        if row[7] is None:
+            gapstart = block.get("gapstart")
+            script, _ = payout_of(block) if payout else (None, None)
+            # `adder` is not compared: its column has NUMERIC affinity, so a
+            # value too large for 64 bits was stored rounded as REAL.
+            same = (
+                row[0] == block.get("shift")
+                and (row[2] if row[2] is None else str(row[2])) == (str(gapstart) if gapstart is not None else None)
+                and row[3] == block.get("gaplen")
+                and row[4] == block.get("merit")
+                and row[5] == (len(str(gapstart)) if gapstart is not None else None)
+                and (not payout or row[6] == script)
+            )
+            if same:
+                conn.execute("UPDATE gapchain SET hash = ? WHERE height = ?", (bh, h))
+                backfilled += 1
+                continue
+        pv = calibrator.value_for(block.get("difficulty")) if calibrator is not None else rpc("getnetworkminingpower")
+        store_block(conn, block, pv)
+        repaired += 1
+        if repaired <= 20:
+            log(f"tail repair: height {h} rewritten from active block {str(bh)[:16]}...")
+    conn.commit()
+    log(f"tail verify: {top - low + 1} heights checked, {repaired} repaired, {backfilled} hash-backfilled")
+    return repaired + backfilled
 
 
 def backfill_payout(conn, rpc, count, progress_every=50):
@@ -386,6 +511,18 @@ def parse_args():
             "attribution existed are covered without re-syncing the whole chain."
         ),
     )
+    parser.add_argument(
+        "--verify-tail",
+        type=int,
+        default=100,
+        metavar="N",
+        help=(
+            "On startup, re-fetch the N highest synced blocks and repair rows "
+            "whose stored block hash does not match the active chain (stale "
+            "rows left by a reorg) or whose hash is still NULL; also backfills "
+            "the hash column for the tail. 0 disables the check."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -415,10 +552,22 @@ def main():
         filled = backfill_payout(conn, rpc, args.backfill_payout)
         print(f"payout backfill done: {filled} heights")
 
+    if args.verify_tail > 0:
+        tail_height = get_last_height(conn)
+        if tail_height is not None:
+            verify_and_repair_tail(
+                conn, rpc, tail_height, args.verify_tail,
+                primesps_mode=args.primesps_mode,
+                recalibrate_every=args.recalibrate_every,
+                payout=not args.no_payout,
+            )
+
     if args.from_height is not None:
         start = args.from_height
     else:
         last_height = get_last_height(conn)
+        if last_height is not None:
+            last_height = reconcile_tip(conn, rpc, last_height, tip)
         start = (last_height or 0) + 1
 
     if args.to_height is not None:
@@ -445,6 +594,13 @@ def main():
             except Exception as exc:
                 print(f"RPC poll error: {exc}", file=sys.stderr)
                 continue
+            try:
+                new_end = reconcile_tip(conn, rpc, end, new_tip)
+            except Exception as exc:
+                print(f"reorg check error: {exc}", file=sys.stderr)
+                continue
+            if new_end != end:
+                end = new_end
             if new_tip > end:
                 print(f"New tip detected: {new_tip}")
                 synced = sync_range(

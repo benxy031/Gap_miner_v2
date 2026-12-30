@@ -942,6 +942,20 @@ static int run_width_and_adapter_test(void) {
         fprintf(stderr, "  FAIL: CRT period omitted from candidate bound\n");
         ok = 0;
     }
+    mpz_set_ui(period, 1);
+    mpz_mul_2exp(period, period, 1018);
+    if (gpu_adapter_crt_candidate_bits(1024, period, 40000) != 1280) {
+        fprintf(stderr, "  FAIL: tight CRT bound at shift 1024 (%u)\n",
+                gpu_adapter_crt_candidate_bits(1024, period, 40000));
+        ok = 0;
+    }
+    mpz_set_ui(period, 1);
+    mpz_mul_2exp(period, period, 500);
+    if (gpu_adapter_crt_candidate_bits(512, period, 32000) != 768) {
+        fprintf(stderr, "  FAIL: tight CRT bound at shift 512 (%u)\n",
+                gpu_adapter_crt_candidate_bits(512, period, 32000));
+        ok = 0;
+    }
     mpz_clears(bound, period, NULL);
 
     for (size_t j = 0; j < sizeof(test_limbs) / sizeof(test_limbs[0]); j++) {

@@ -769,3 +769,135 @@ produced 6 accepted blocks in ~3 min.
 Failed variants (removed): widening the tail windows' slices (tests +30-60 %,
 no win/s gain) and a slice-growth ceiling (tests +10-30 %, gather buffer
 overflow); see CLOSED_FINGERPRINTS.
+
+
+## 13. Mining-cover yield anneals at shifts 512 / 720 / 730 / 1017, m40 (2026-12-29)
+
+Requested: new yield-optimized m40 mining covers for shifts 512, 720, 730
+and 1017.  Geometry for each: `logbase = (256+shift)·ln2`,
+`gap_target = ceil(40·logbase)`, primes = the largest cover that fits the
+mining budget (`log2 P <= shift`) while keeping the CRT row-walk efficient
+(see the headroom finding below).  Yield targets follow §11/§12:
+`--yield-merits 35,40,45 --yield-min-merit 35`, then a 40-only polish
+(`--yield-merits 40 --yield-min-merit 40`).
+
+### Shipped files
+
+| file | shift | primes | log2 P | headroom (bits) | gap_target | survivors | coverage | md5 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `data/crt/m23/shift512_p74_yield_m40.txt` | 512 | 74 | 500.471 | 11.53 | 21294 | 1618 | 92.4013 % | `f38f469b325df5b8e50bcd6e93e3d669` |
+| `data/crt/m23/shift720_p98_yield_m40.txt` | 720 | 98 | 711.628 | 8.37 | 27061 | 1864 | 93.1116 % | `e474ff5550101526bd497fd4d4ef7700` |
+| `data/crt/m23/shift730_p99_yield_m40.txt` | 730 | 99 | 720.659 | 9.34 | 27338 | 1870 | 93.1595 % | `66629e096302349ea0769896640f6c54` |
+| `data/crt/m23/shift1017_p130_yield_m40.txt` | 1017 | 130 | 1008.947 | 8.05 | 35296 | 2216 | 93.7215 % | `7928d2edbbb286f4483dc3648040f7f1` |
+
+`coverage = 1 - n_candidates/(gap_target-1)`.  `test_crt_runtime <file>`:
+**ALL TESTS PASSED** for all four (template survivors == yield model).
+
+### Yield result vs the best retargeted seed
+
+`Y_m` = `bin/cover_max --file F --yield-merits m` (walker span of the m40
+file: `[-4096, gap_target + 18·logbase)`), evaluated over 16/20/24/30/35/40/45.
+
+| shift (file) | survivors | Y16 | Y20 | Y24 | Y30 | Y35 | Y40 | Y45 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 512 p74 | 1618 | 9.6670e-05 | 3.8123e-06 | 1.4000e-07 | 8.2642e-10 | 9.3953e-12 | **8.8087e-14** | 7.2979e-16 |
+| ratio to seed (p74_lex_m30 retargeted) | -8 | x0.757 | x0.746 | x0.779 | x0.890 | x1.037 | **x1.195** | x1.395 |
+| 720 p98 | 1864 | 1.9047e-04 | 9.0471e-06 | 3.9173e-07 | 2.8341e-09 | 3.7724e-11 | **4.1426e-13** | 3.8802e-15 |
+| ratio to seed (p98_lex_m45 retargeted) | +4 | x1.117 | x1.150 | x1.173 | x1.172 | x1.160 | **x1.143** | x1.141 |
+| 730 p99 | 1870 | 1.9357e-04 | 9.3047e-06 | 4.0420e-07 | 2.9446e-09 | 3.9406e-11 | **4.3232e-13** | 4.0013e-15 |
+| ratio to seed (p98_lex_m45 retargeted, extended to 99) | +2 | x1.004 | x1.009 | x1.012 | x1.021 | x1.032 | **x1.036** | x1.038 |
+| 1017 p130 | 2216 | 3.1964e-04 | 1.7127e-05 | 8.2601e-07 | 6.4648e-09 | 8.7431e-11 | **9.5766e-13** | 8.9146e-15 |
+| ratio to seed (p130_lex_m30 retargeted) | -16 | x1.002 | x1.015 | x1.037 | x1.105 | x1.198 | **x1.304** | x1.395 |
+
+The m40 anneal trades low-merit yield for the target (e.g. 512: Y16 x0.76,
+Y40 x1.20, Y45 x1.40) — same shape as §11; use the m30 covers when the
+objective is the live 24.5 difficulty, these when it is merit 40.
+
+### Row-walk headroom decides prime count (found by the dev tests)
+
+The CRT row walk batches `floor(2^shift/P)` translates of the cover per
+header nonce (`CRT_ROWS_BATCH` default 64, `GPU_SIEVE_BATCH` 1024 windows).
+A cover using the maximum prime count can fill nearly all of `2^shift` and
+collapse the row/batch size:
+
+| shift | cover | headroom | dev GPU sieve batch | dev win/s (m24.5) | Y40 | Y40 x win/s |
+|---|---|---:|---:|---:|---:|---:|
+| 512 | `p74_yield_m40` (shipped) | 11.53 bits | 64.00 win/batch | **14,900-15,225** | 8.8087e-14 | **1.33e-9** |
+| 512 | `p75_yield_m40` (rejected; 2.96 bits -> ~7 rows) | 2.96 bits | 6.80 win/batch | 10,986-11,472 | 1.0908e-13 | 1.22e-9 |
+| 730 | `p99_yield_m40` (shipped) | 9.34 bits | 64.00 win/batch | **13,042-13,107** | 4.3232e-13 | **5.66e-9** |
+| 730 | `p100_yield_m40` (rejected; 0.26 bits -> 1.2 rows) | 0.26 bits | 1.00 win/batch | 4,618-4,666 | 4.6982e-13 | 2.17e-9 |
+
+At shift 512 the 75-prime cover has 24 % higher Y40 but is 29 % slower
+(6.8 windows/batch vs 64); at shift 730 the 100-prime cover has 8 % higher
+Y40 but is 2.8x slower (1.0 windows/batch vs 64).  The shipped choices
+maximize Y40 x win/s: p74 at 512 (+9 % vs p75 at m40, +26 % at live m24.5)
+and p99 at 730 (x2.61 vs p100).  Lesson: keep at least ~8 bits of primorial
+headroom on a mining cover (`2^headroom >> CRT_ROWS_BATCH`); existing
+shift720 p98 (8.37) and shift1017 p130 (8.05) already do.  From-scratch
+`gen_crt --ctr-anneal` seeds at 730 were ~3x worse than the retargeted 720
+seeds (Y40 1.39e-13 p100 / 1.35e-13 p99) and were discarded.
+
+### Commands and search evidence
+
+Seed files are the existing covers for each shift retargeted to
+`merit 40.00 / gap_target` (header rewrite + recomputed `n_candidates`);
+730's seed is `shift720_p98_lex_m45` retargeted and extended with
+`cover_max --file <seed> --extend-to 99 --seconds 1`.
+
+```sh
+bin/cover_max --file <retargeted seed> \
+    --yield-merits 35,40,45 --yield-min-merit 35 --optimize-yield \
+    --moves 200000 --seconds 300 --seed 1 --out <a>
+bin/cover_max --file <a> \
+    --yield-merits 40 --yield-min-merit 40 --optimize-yield \
+    --moves 200000 --seconds 300 --seed 21 --out <final>
+bin/test_crt_runtime <final>   # ALL TESTS PASSED
+```
+
+* 512 p74: the 35/40/45 run (43 calls) and the 40-only run (87 calls) from
+  the seed converged to the identical residue set (`-ΣlnY(35,40,45)` =
+  90.305035, `-lnY40` = 30.060452); a 40-only warm restart (101 calls) found
+  no improvement.
+* 720 p98: 35/40/45 run (39 calls) -> 85.745343; 40-only run (80 calls)
+  -> -lnY40 = 28.512279 (Y40 4.1426e-13); 35/40/45 warm restart (40 calls) unchanged;
+  second seed `p98_lex_m40` ended at 85.849930 (worse).
+* 730 p99: 35/40/45 run (41 calls) -> 85.578859; both the 40-only run (73
+  calls) and a warm restart (36 calls) produced the same file; p100 annealed
+  to 85.3304 but lost on Y40 x win/s (table above).
+* 1017 p130: 35/40/45 run (33 calls) -> 83.185536; warm restart (34 calls) and
+  40-only run (66 calls) found no improvement; second seed `covermax_m30`
+  ended at 83.434524 (worse).
+
+### Dev tests (RTX 3070, `--threads 4 --sieve-primes 11000000`, `CRT_WINDOW_OWNED=16000`, dry-run)
+
+`--merit 24.5`, 35 s arms (one 30 s ROLLING STATS block):
+
+| cover | win/s | GPU MR tests/window | GPU sieve batch | GPU MR acc/wall |
+|---|---:|---:|---:|---:|
+| shift512 p74 | 15,225 | 64.7 | 64.00 | 1.63 |
+| shift720 p98 | 12,644 | 62.7 | 64.00 | 2.04 |
+| shift730 p99 | 13,042 | 60.8 | 64.00 | 2.14 |
+| shift1017 p130 | 8,011 | 66.4 | 64.00 | 2.67 |
+
+No warnings; one live-threshold candidate appeared during the 512 arm
+(`cand=1`).  Empirical yield check at `--merit 18`, 65 s arms, against the
+model on the miner's trimmed span (`cover_max --yield-span 0,16000+g18`):
+
+| cover | candidates / windows | measured /win | model /win | ratio |
+|---|---:|---:|---:|---:|
+| shift512 p74 | 15 / 892,544 | 1.681e-05 | 1.660e-05 | 1.01 |
+| shift720 p98 | 20 / 630,614 | 3.172e-05 | 3.850e-05 | 0.82 |
+| shift730 p99 | 29 / 612,288 | 4.736e-05 | 3.914e-05 | 1.21 |
+| shift1017 p130 | 27 / 391,168 | 6.902e-05 | 6.373e-05 | 1.08 |
+
+(Poisson SE on n=15-29 is ~±20 %; all consistent with the model.)
+`MINING_JUMP2_VERIFY=1` at `--merit 18`: 0 mismatches for all four covers
+(`bad_windows=0 bad_pairs=0`, 14-24 verify lines each).  One 1017 merit-18
+arm hit a transient startup VRAM OOM with 4 workers on the 8 GB dev card
+("gpu_sieve: offsets alloc: out of memory", worker fell back to CPU); the
+rerun was clean — a dev-VRAM capacity race, not cover-related
+(`test_crt_runtime` and all other arms were clean).
+
+Merit 40 itself is not measurable empirically (Y40 8.8e-14 .. 9.6e-13 per
+window -> mean wait ~1e12-1e13 windows); layer: **model prediction** for
+Y40, **measured** for win/s, parity and the merit-18 yield calibration.

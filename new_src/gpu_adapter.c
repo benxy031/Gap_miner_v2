@@ -104,19 +104,41 @@ struct gpu_fermat_ctx *gpu_adapter_get_fermat_ctx(struct gpu_adapter *adapter) {
 
 uint32_t gpu_adapter_crt_candidate_bits(uint32_t shift, const mpz_t period,
                                         uint64_t max_interval) {
-    mpz_t bound, extra;
-    mpz_inits(bound, extra, NULL);
-    mpz_set_ui(bound, 1);
-    mpz_mul_2exp(bound, bound, 256U + shift);
+    mpz_t bound, extra, interval_mz;
+    mpz_inits(bound, extra, interval_mz, NULL);
+    mpz_import(interval_mz, 1, -1, sizeof(max_interval), 0, 0, &max_interval);
+
+    /* Tight case: when the row walk keeps every row inside [0, 2^shift),
+       i.e. max_interval < period <= 2^shift - max_interval, the adder plus
+       scan offset is at most 2^shift - 1 for any hash and row (rowCount == 0
+       forces one row, whose nadd0 < period; otherwise the last row leaves at
+       least period >= max_interval + 1 of headroom).  The candidate is then
+       at most (2^256 - 1) << shift + 2^shift - 1 = 2^(256 + shift) - 1,
+       which fits exactly in 256 + shift bits.  The conservative bound below
+       overcounts by a whole bit at limb boundaries (e.g. shift 1024 -> 1281
+       bits -> AL24 scalar fallback, shift 512 -> 769 bits -> AL16 instead of
+       AL12). */
     mpz_set_ui(extra, 1);
     mpz_mul_2exp(extra, extra, shift);
-    if (mpz_cmp(period, extra) > 0)
-        mpz_set(extra, period);
-    mpz_add(bound, bound, extra);
-    mpz_import(extra, 1, -1, sizeof(max_interval), 0, 0, &max_interval);
-    mpz_add(bound, bound, extra);
+    mpz_sub(extra, extra, interval_mz);          /* 2^shift - max_interval */
+    int tight = mpz_cmp(period, interval_mz) > 0 &&
+                mpz_cmp(period, extra) <= 0;
+    if (tight) {
+        mpz_set_ui(bound, 1);
+        mpz_mul_2exp(bound, bound, 256U + shift);
+        mpz_sub_ui(bound, bound, 1);             /* 2^(256+shift) - 1 */
+    } else {
+        mpz_set_ui(bound, 1);
+        mpz_mul_2exp(bound, bound, 256U + shift);
+        mpz_set_ui(extra, 1);
+        mpz_mul_2exp(extra, extra, shift);
+        if (mpz_cmp(period, extra) > 0)
+            mpz_set(extra, period);
+        mpz_add(bound, bound, extra);
+        mpz_add(bound, bound, interval_mz);
+    }
     size_t bits = mpz_sizeinbase(bound, 2);
-    mpz_clears(bound, extra, NULL);
+    mpz_clears(bound, extra, interval_mz, NULL);
     if (bits > UINT32_MAX) {
         fprintf(stderr, "[GPUAdapter] CRT candidate bound exceeds uint32_t bits\n");
         return UINT32_MAX;

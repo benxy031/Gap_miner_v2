@@ -1345,11 +1345,13 @@ instead of 1600 — which at this width beats CGBN outright.
 
 **Which shifts use it.** Verified on the shipped binary with
 `--shift N --enable-gpu-fermat` (the banner prints the chosen kernel): every
-shift **≤ 767** lands on AL ≤ 16 and stays on CGBN; **768-1023** lands on AL=20,
-where SOS is the candidate kernel; **1024** gives a 1281-bit conservative bound,
-i.e. AL=24, which has no CGBN case and falls back to the scalar kernel — a
-pre-existing cliff at the very top of the miner's range, unrelated to this kernel
-and unchanged by it.
+shift **≤ 767** lands on AL ≤ 16 and stays on CGBN (the tight candidate bound
+puts shift 512 on AL=12 instead of AL=16); **768-1023** lands on AL=20, where
+SOS is the candidate kernel; **1024** also stays on AL=20 now — the tight bound
+is 1280 bits (`period <= 2^shift - interval`), so the old 1281-bit conservative
+estimate that forced AL=24 and the scalar fallback no longer applies when the
+CRT period leaves the scan interval headroom.  Outside that condition the
+conservative estimate is unchanged.
 
 **It is selected by batch size as well as width, and the rule is not a single
 threshold.** Both kernels quantise badly on a 46-SM card: each SM holds 5 CGBN
